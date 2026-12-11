@@ -1,0 +1,35 @@
+#!/bin/sh
+set -eu
+
+if [ "$(id -u)" -ne 0 ]; then
+    printf '%s\n' '请使用 sudo 运行本安装程序。' >&2
+    exit 1
+fi
+
+account=${1:-${SUDO_USER:-}}
+case "$account" in
+    ''|root|*[!a-zA-Z0-9_-]*)
+        printf '%s\n' '请指定运行 uu-linux-hybrid 的普通 Linux 用户。' >&2
+        exit 1
+        ;;
+esac
+if ! id "$account" >/dev/null 2>&1 || [ "$(id -u "$account")" = 0 ]; then
+    printf '%s\n' '无法确认目标普通用户。' >&2
+    exit 1
+fi
+
+directory=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+binary="$directory/../target/debug/uu-linux-hybrid"
+if [ ! -x "$binary" ]; then
+    printf '%s\n' '请先在项目目录构建 target/debug/uu-linux-hybrid。' >&2
+    exit 1
+fi
+
+install -d -o root -g root -m 0755 /usr/local/libexec /etc/systemd/system/uulinux-host.socket.d
+install -o root -g root -m 0755 "$binary" /usr/local/libexec/uulinux-host
+install -o root -g root -m 0644 "$directory/uulinux-host.socket" "$directory/uulinux-host@.service" /etc/systemd/system/
+printf '[Socket]\nSocketUser=%s\n' "$account" > /etc/systemd/system/uulinux-host.socket.d/10-user.conf
+chmod 0644 /etc/systemd/system/uulinux-host.socket.d/10-user.conf
+systemctl daemon-reload
+systemctl enable uulinux-host.socket
+systemctl restart uulinux-host.socket

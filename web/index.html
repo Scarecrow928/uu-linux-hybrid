@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f5f6f2">
+  <title>uu-linux-hybrid</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/assets/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="top-inner">
+      <a class="brand" href="#overview"><span class="brand-icon" aria-hidden="true"><i></i><i></i><i></i></span><span>uu-linux-hybrid</span></a>
+      <nav aria-label="主导航">
+        <a href="#overview" data-nav="overview">概览</a>
+        <a href="#games" data-nav="games">游戏列表</a>
+        <a href="#debug" data-nav="debug">调试</a>
+      </nav>
+      <div class="account-slot">
+        <button type="button" id="open-login" class="button button-quiet">登录</button>
+        <a id="account-link" class="account-link" href="#account" hidden><span class="avatar" aria-hidden="true">U</span><span id="account-label">网易账号</span></a>
+      </div>
+    </div>
+  </header>
+
+  <main class="page" id="main">
+    <section id="overview" data-page="overview" aria-labelledby="overview-title">
+      <div class="page-title">
+        <h1 id="overview-title">当前概览</h1>
+        <p>查看和管理当前的加速会话。</p>
+      </div>
+      <div class="hero">
+        <div class="hero-content">
+          <span class="state" role="status"><i></i><span id="acceleration-state">空闲</span></span>
+          <h2 id="acceleration-title">当前没有正在<em>加速</em>的游戏</h2>
+          <div class="button-group">
+            <a href="#games" class="button button-primary">浏览游戏 <span aria-hidden="true">↗</span></a>
+            <button type="button" class="button button-quiet danger" id="overview-stop" disabled>停止加速</button>
+          </div>
+          <p id="overview-stop-status" class="muted" role="status"></p>
+        </div>
+        <div class="hero-graphic" aria-hidden="true">
+          <span class="orbit orbit-outer"></span><span class="orbit orbit-inner"></span>
+          <span class="orb orb-left"></span><span class="orb orb-right"></span>
+          <span class="hero-icon"><i></i><i></i><i></i></span>
+        </div>
+      </div>
+      <div class="overview-grid">
+        <a class="quick-card" href="#game/59531699e3a8b26643f1c001">
+          <span class="quick-icon" aria-hidden="true">S</span>
+          <span><strong>Steam 商店</strong><small>查看区服和候选节点</small></span>
+          <span class="arrow" aria-hidden="true">↗</span>
+        </a>
+        <a class="quick-card" href="#debug">
+          <span class="quick-icon terminal-icon" aria-hidden="true">›_</span>
+          <span><strong>引擎诊断</strong><small>检查加载状态与运行记录</small></span>
+          <span class="arrow" aria-hidden="true">↗</span>
+        </a>
+      </div>
+    </section>
+
+    <section id="games" data-page="games" aria-labelledby="games-title" hidden>
+      <div class="page-title"><h1 id="games-title">游戏列表</h1><p>查找游戏、主机平台和加速服务。</p></div>
+      <form id="game-form" class="filters" role="search">
+        <label class="search-box"><span class="search-icon" aria-hidden="true"></span><input id="game-search" type="search" aria-label="搜索游戏" placeholder="搜索游戏名、别名或拼音" maxlength="80" autocomplete="off"></label>
+        <label class="filter"><span>平台</span><select id="game-platform" aria-label="筛选平台"></select></label>
+        <label class="free-filter"><input id="game-free" type="checkbox"> 免费可用</label>
+      </form>
+      <p class="result-meta" id="game-status" role="status"></p>
+      <ul id="game-list" class="game-grid"></ul>
+      <div id="game-pages" class="pagination" aria-label="游戏分页" hidden>
+        <button type="button" class="button button-quiet" data-page-step="-1">上一页</button>
+        <form id="game-jump" class="page-jump"><label class="sr-only" for="game-number">跳转页码</label><input id="game-number" type="number" min="1" value="1" required><span id="game-page-total"></span></form>
+        <button type="button" class="button button-quiet" data-page-step="1">下一页</button>
+      </div>
+    </section>
+
+    <section id="game" data-page="game" aria-labelledby="detail-title" hidden>
+      <a id="back-games" href="#games" class="back">← 返回游戏列表</a>
+      <div class="page-title detail-heading"><div><h1 id="detail-title">游戏详情</h1><p id="detail-subtitle" hidden></p></div><div class="button-group" id="detail-tags" hidden><span class="tag" id="detail-platform"></span><span class="tag free" id="detail-free" hidden>免费</span></div></div>
+      <div id="detail-content" class="detail-grid" hidden>
+        <aside class="panel game-controls" aria-label="加速选项">
+          <button type="button" class="button button-primary" id="auto-accelerate" disabled>自动加速</button>
+          <button type="button" class="button button-quiet danger" id="game-stop" disabled>停止加速</button>
+          <button type="button" class="button button-quiet" id="refresh-nodes" disabled>刷新节点</button>
+        </aside>
+        <div class="panel node-panel">
+          <div class="panel-title">
+            <div><h2>候选节点</h2><span class="muted" id="node-meta"></span></div>
+            <label class="filter" id="zone-controls" for="game-zone" hidden>区服 <select id="game-zone"></select></label>
+          </div>
+          <p id="node-status" class="muted" role="status"></p>
+          <p id="detail-membership" class="muted" hidden>当前账号未开通会员，此游戏未标为免费。可用性以网易的实际应答为准。</p>
+          <p id="start-status" class="muted" role="status" hidden></p>
+          <p id="game-stop-status" class="muted" role="status"></p>
+          <button id="detail-login" class="button button-quiet" type="button" hidden>登录后查看节点</button>
+          <div id="node-table" hidden>
+            <div class="node-row node-head" aria-hidden="true"><span>节点 / 地点</span><span>延迟</span><span>加速类型</span><span>拥挤度</span></div>
+            <ul id="node-list"></ul>
+          </div>
+          <div id="node-pages" class="pagination" aria-label="节点分页" hidden>
+            <button type="button" class="button button-quiet" data-page-step="-1">上一页</button><span></span><button type="button" class="button button-quiet" data-page-step="1">下一页</button>
+          </div>
+        </div>
+      </div>
+      <p id="detail-error" role="status"></p>
+    </section>
+
+    <section id="debug" data-page="debug" aria-labelledby="debug-title" hidden>
+      <div class="page-title"><h1 id="debug-title">调试</h1><p>查看自检结果和最近操作，定位失败步骤。</p></div>
+      <section class="panel diagnostic-panel" aria-labelledby="checks-heading">
+        <div class="panel-title">
+          <h2 id="checks-heading">分阶段自检</h2>
+          <button type="button" class="button button-primary" id="probe">运行离线自检</button>
+        </div>
+        <p id="diagnostic-progress" class="muted" role="status"></p>
+        <div id="diagnostic-checks" class="diagnostic-checks"></div>
+      </section>
+      <section class="panel diagnostic-panel" aria-labelledby="logs-heading">
+        <div class="panel-title">
+          <h2 id="logs-heading">最近操作</h2>
+          <div class="button-group diagnostic-filters">
+            <select id="log-category" aria-label="按操作类型筛选"><option value="">全部操作</option></select>
+            <select id="log-filter" aria-label="按结果筛选"><option value="">全部结果</option><option value="failed">仅失败</option></select>
+            <button type="button" id="refresh-logs" class="button button-quiet">刷新</button>
+          </div>
+        </div>
+        <ul id="event-list" class="event-list"></ul>
+        <p id="diagnostic-error" class="error-text" role="status"></p>
+      </section>
+    </section>
+
+    <section id="account" data-page="account" aria-labelledby="account-title" hidden>
+      <div class="page-title"><h1 id="account-title">账号</h1></div>
+      <div class="panel account-panel">
+        <div class="account-card"><span class="avatar large" aria-hidden="true">U</span><div><h2>网易账号</h2><p id="account-id" class="muted"></p></div></div>
+        <dl class="checks" id="account-checks"></dl>
+        <div class="button-group">
+          <button id="account-login" type="button" class="button button-primary" hidden>登录</button>
+          <button id="sms-restore" type="button" class="button button-quiet" hidden>恢复会话</button>
+          <button id="sms-logout" type="button" class="button button-quiet danger" hidden>登出本机</button>
+        </div>
+        <p id="account-notice" class="muted" role="status"></p>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="login-dialog" aria-labelledby="login-title">
+    <div class="panel-title"><h2 id="login-title">登录网易账号</h2><button type="button" class="icon-button" data-close="login-dialog" aria-label="关闭">×</button></div>
+    <div class="segmented" aria-label="登录方式">
+      <button id="use-sms" disabled type="button" aria-pressed="true">手机验证码</button>
+      <button id="use-qr" type="button" aria-pressed="false">微信扫码</button>
+    </div>
+    <p id="sms-availability" class="muted" role="status" hidden>当前服务未启用手机号登录。</p>
+    <form id="sms-form" class="form-stack">
+      <label for="phone">手机号</label>
+      <input id="phone" type="tel" inputmode="numeric" autocomplete="tel-national" maxlength="11" placeholder="11 位手机号">
+      <label for="sms-code">验证码</label>
+      <div class="code-row">
+        <input id="sms-code" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="6 位验证码" disabled>
+        <button id="sms-send" class="button button-quiet" type="button">获取验证码</button>
+      </div>
+      <button id="sms-verify" class="button button-primary" type="submit" disabled>登录</button>
+      <p id="sms-status" class="muted" role="status">使用网易发送到手机上的验证码登录。</p>
+    </form>
+    <div id="qr-form" class="form-stack" hidden>
+      <button id="qr-start" type="button" class="button button-primary">获取登录码</button>
+      <img id="qr-image" width="184" height="184" alt="网易 UU 微信登录码" hidden>
+      <p id="qr-status" class="muted" role="status">扫码后在微信上确认。当前可用手机号建立 uu-linux-hybrid 账号会话。</p>
+    </div>
+  </dialog>
+
+  <dialog id="node-dialog" class="wide-dialog" aria-labelledby="node-title">
+    <div class="panel-title"><h2 id="node-title">节点详情</h2><button type="button" class="icon-button" data-close="node-dialog" aria-label="关闭">×</button></div>
+    <div class="panel-title"><h3>官方字段</h3><div class="button-group"><button type="button" class="button button-primary" id="start-node" hidden>使用此路由节点</button><button type="button" class="button button-quiet" id="copy-node" disabled>复制 JSON</button></div></div>
+    <pre id="node-json" tabindex="0"></pre><p id="copy-status" role="status" class="muted"></p>
+  </dialog>
+</body>
+</html>

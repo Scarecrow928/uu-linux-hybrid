@@ -1,0 +1,14 @@
+[Unit]
+Description=uu-linux-hybrid host DNS and routing session
+
+[Service]
+Type=exec
+ExecStart=/usr/local/libexec/uulinux-host --host-ingress
+ExecStopPost=/usr/local/libexec/uulinux-host --host-ingress-cleanup
+RuntimeDirectory=uulinux-host-%i
+RuntimeDirectoryMode=0700
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+NoNewPrivileges=yes
+TimeoutStopSec=10
