@@ -190,6 +190,17 @@ impl Config {
                 }),
             "UU_STATE_DIR",
         )?;
+        let credential_path = path("UU_CREDENTIAL_PATH", file.credential_path)
+            .unwrap_or_else(|| state_dir.join(credential_filename));
+        let web_password_file = path("UU_WEB_PASSWORD_FILE", file.web_password_file);
+        if !matches!(credential_backend, CredentialBackend::Disabled) {
+            for secret in [&credential_key_path, &web_password_file]
+                .into_iter()
+                .flatten()
+            {
+                separate_files(&credential_path, secret)?;
+            }
+        }
         Ok(Self {
             listen,
             lan_test: lan_test || !listen.ip().is_loopback(),
@@ -208,12 +219,11 @@ impl Config {
             wineserver: resolve_command(wineserver),
             engine_dir: path("UU_ENGINE_DIR", file.engine_dir),
             engine_build: parse_env("UU_ENGINE_BUILD")?.or(file.engine_build),
-            credential_path: path("UU_CREDENTIAL_PATH", file.credential_path)
-                .unwrap_or_else(|| state_dir.join(credential_filename)),
+            credential_path,
             state_dir,
             credential_backend,
             credential_key_path,
-            web_password_file: path("UU_WEB_PASSWORD_FILE", file.web_password_file),
+            web_password_file,
             ingress: match env::var("UU_HOST_INGRESS").as_deref() {
                 Ok("0") => Ingress::Disabled,
                 Ok("1") => Ingress::Required,
@@ -235,4 +245,29 @@ fn parse_env<T: std::str::FromStr>(name: &str) -> io::Result<Option<T>> {
         Err(env::VarError::NotPresent) => Ok(None),
         Err(error) => Err(io::Error::other(error)),
     }
+}
+
+// Saving replaces this path and logout unlinks it. Neither may target a secret.
+fn separate_files(credential: &Path, secret: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let same = match (credential.metadata(), secret.metadata()) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    };
+    if credential == secret || same {
+        return Err(io::Error::other("账号凭据不能与密钥或网页管理密码共用文件"));
+    }
+    Ok(())
+}
+
+#[test]
+fn secrets_must_be_separate_from_the_session_file() {
+    let root = crate::components::test_scratch("secret-paths");
+    let secret = root.0.join("key");
+    let session = root.0.join("session");
+    assert!(separate_files(&secret, &secret).is_err());
+    fs::write(&secret, b"fixture").unwrap();
+    separate_files(&session, &secret).unwrap();
+    std::os::unix::fs::symlink(&secret, &session).unwrap();
+    assert!(separate_files(&session, &secret).is_err());
 }

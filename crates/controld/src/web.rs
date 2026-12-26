@@ -2,7 +2,7 @@ use std::{
     convert::Infallible,
     fs::File,
     io::{self, Read},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
 };
 
@@ -32,7 +32,10 @@ impl Access {
     pub fn new(lan: bool, path: Option<&Path>) -> io::Result<Self> {
         let password = path
             .map(|path| {
-                let file = File::open(path)?;
+                let file = File::options()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(path)?;
                 let meta = file.metadata()?;
                 if !meta.is_file()
                     || meta.uid() != unsafe { libc::geteuid() }
@@ -43,8 +46,12 @@ impl Access {
                     ));
                 }
                 let mut token = String::new();
-                file.take(513).read_to_string(&mut token)?;
-                let token = token.trim();
+                // Allow one LF or CRLF, and read one extra byte to reject truncation.
+                file.take(515).read_to_string(&mut token)?;
+                let token = token
+                    .strip_suffix("\r\n")
+                    .or_else(|| token.strip_suffix('\n'))
+                    .unwrap_or(&token);
                 if !(16..=512).contains(&token.len())
                     || !token.bytes().all(|b| b.is_ascii_graphic())
                 {
@@ -249,4 +256,25 @@ fn is_loopback_host(host: &str) -> bool {
 fn is_lan_host(host: &str) -> bool {
     host.parse::<std::net::SocketAddrV4>()
         .is_ok_and(|addr| addr.port() > 0 && addr.ip().is_private())
+}
+
+#[test]
+fn password_file_accepts_one_complete_line_only() {
+    let root = crate::components::test_scratch("web-password");
+    let path = root.0.join("password");
+    File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .unwrap();
+    let check = |value: &str| {
+        std::fs::write(&path, value).unwrap();
+        Access::new(true, Some(&path)).is_ok()
+    };
+    let max = "x".repeat(512);
+    assert!(check(&max));
+    assert!(check(&format!("{max}\r\n")));
+    assert!(!check(&format!("{max}\nextra")));
+    assert!(!check(&format!(" {max}")));
 }

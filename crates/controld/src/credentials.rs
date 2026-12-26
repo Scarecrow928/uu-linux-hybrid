@@ -39,7 +39,10 @@ impl Store {
         let Some(path) = &self.key else {
             return systemd_crypt(operation, bytes);
         };
-        let mut file = File::open(path)?;
+        let mut file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?;
         let metadata = file.metadata()?;
         if !metadata.is_file()
             || metadata.len() != 32
@@ -89,8 +92,14 @@ impl Store {
 
     pub fn load(&self) -> io::Result<AccountCredential> {
         let mut encrypted = Vec::new();
-        File::open(&self.path)?
-            .take((MAX_ENCRYPTED_SIZE + 1) as u64)
+        let file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&self.path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("账号凭据必须是普通文件"));
+        }
+        file.take((MAX_ENCRYPTED_SIZE + 1) as u64)
             .read_to_end(&mut encrypted)?;
         if encrypted.len() > MAX_ENCRYPTED_SIZE {
             return Err(io::Error::new(
@@ -104,8 +113,15 @@ impl Store {
     }
 
     pub fn save(&self, credential: &AccountCredential) -> io::Result<()> {
+        credential.validate()?;
         let plaintext = serde_json::to_vec(credential).map_err(io::Error::other)?;
+        if plaintext.len() > MAX_ENCRYPTED_SIZE {
+            return Err(io::Error::other("账号凭据过大"));
+        }
         let encrypted = self.crypt("encrypt", &plaintext)?;
+        if encrypted.len() > MAX_ENCRYPTED_SIZE {
+            return Err(io::Error::other("加密后的账号凭据过大"));
+        }
         let directory = self.path.parent().expect("credential path has a directory");
         DirBuilder::new()
             .recursive(true)
@@ -208,6 +224,13 @@ mod tests {
             key: Some(copied_key.clone()),
         };
         let ciphertext = fs::read(&path).unwrap();
+        // Plaintext fits the limit, but the encrypted envelope would exceed it.
+        let oversized = serde_json::from_value(serde_json::json!({
+            "phone":"10000000000", "token":"x".repeat(MAX_ENCRYPTED_SIZE - 50)
+        }))
+        .unwrap();
+        assert!(reopened.save(&oversized).is_err());
+        assert_eq!(fs::read(&path).unwrap(), ciphertext);
         assert!(
             !ciphertext
                 .windows(13)
