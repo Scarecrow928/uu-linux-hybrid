@@ -375,8 +375,12 @@ impl Components {
                     for item in remaining {
                         installer::check_cancelled(&self.shutting_down)?;
                         if let Ok(component) = self.checked_copy(item) {
-                            fallback = Some(component);
-                            break;
+                            if component.can_accelerate() {
+                                fallback = Some(component);
+                                break;
+                            }
+                            // An offline engine still provides a usable catalog.
+                            fallback.get_or_insert(component);
                         }
                     }
                 }
@@ -789,6 +793,20 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         assert!(store.require().unwrap().directory.ends_with(current));
         assert_eq!(store.inventory().unwrap().items.len(), 2);
+    }
+
+    #[test]
+    fn deletion_prefers_a_working_route_but_keeps_a_catalog_as_last_resort() {
+        let root = test_scratch("route-fallback");
+        let mut store = new_store(&root.0);
+        let working = install(&store, 5265);
+        let offline = install(&store, 5266);
+        let active = install(&store, 5267);
+        store.fixture_check = Some(|build| EngineChecks::fixture(build != 5266, true));
+        manage(&store, Action::Delete(Some(active))).unwrap();
+        assert!(store.require().unwrap().directory.ends_with(&working));
+        manage(&store, Action::Delete(Some(working))).unwrap();
+        assert!(store.require().unwrap().directory.ends_with(offline));
     }
 
     #[test]

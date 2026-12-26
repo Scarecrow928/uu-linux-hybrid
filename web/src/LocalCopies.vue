@@ -121,7 +121,7 @@ async function copyPath(item: LocalComponent) {
           <NPopconfirm positive-text="删除" negative-text="取消"
             @positive-click="change(() => api(versionPath(item), undefined, { method: 'DELETE', timeoutMs: 480_000 }), `已删除构建 ${item.build}。`)">
             <template #trigger><NButton size="small" type="error" secondary :disabled="!canMutate">删除</NButton></template>
-            {{ item.active ? '删除当前启用的版本后，将自动启用最近安装的可用副本。如果没有可用副本，需要重新下载。' : `确认删除构建 ${item.build}？` }}
+            {{ item.active ? '删除后优先启用最近安装且可加速的副本。若都无法加速，仍会尝试保留游戏目录。' : `确认删除构建 ${item.build}？` }}
           </NPopconfirm>
         </div>
       </div>
