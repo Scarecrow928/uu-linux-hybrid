@@ -63,6 +63,12 @@ static BOOL verify_capture(void) {
 int wmain(int argc, wchar_t **argv) {
     BOOL local = argc >= 2 && wcscmp(argv[1], L"local_proxy") == 0;
     BOOL test_start = argc == 3 && wcscmp(argv[2], L"start_fixture") == 0;
+    enum process_fixture fixture = ECHO_ONLY;
+    if (local && argc == 3) {
+        if (wcscmp(argv[2], L"rules_fixture") == 0) fixture = MATCHED;
+        if (wcscmp(argv[2], L"unmatched_fixture") == 0) fixture = UNMATCHED;
+        test_start |= fixture != ECHO_ONLY;
+    }
     BOOL test_bridge = argc == 3 && !local && wcscmp(argv[2], L"bridge_fixture") == 0;
     BOOL live_bridge = argc == 3 && !local && wcscmp(argv[2], L"bridge_live") == 0;
     if (argc < 2 || argc > 3 || (!local && wcscmp(argv[1], L"tun2proxy") != 0) ||
@@ -116,7 +122,7 @@ int wmain(int argc, wchar_t **argv) {
     }
     BOOL ready = has_start && has_stop && cold_stop && capture;
     if (ready && (test_start || test_bridge || live_bridge)) {
-        ready = local ? check_process(start, stop.typed)
+        ready = local ? check_process(start, stop.typed, fixture)
                       : run_route(engine, start, stop.typed, bridge_path, adapter, live_bridge);
     }
     FreeLibrary(engine);

@@ -332,7 +332,7 @@ impl Client {
         engine: Engine,
         cancelled: Option<&AtomicBool>,
     ) -> Result<StartProbe, String> {
-        let (output, _) = self.run_probe(engine, true, cancelled)?;
+        let (output, _) = self.run_probe(engine, Some("start_fixture"), cancelled)?;
         Self::start_result(engine, &output)
     }
 
@@ -462,7 +462,7 @@ impl Client {
     fn run_probe(
         &self,
         engine: Engine,
-        start_fixture: bool,
+        fixture: Option<&str>,
         cancelled: Option<&AtomicBool>,
     ) -> Result<(Output, abi::Compatibility), String> {
         let (_lock, loader, compatibility) = self.prepare_compat(&self.root, engine)?;
@@ -476,7 +476,9 @@ impl Client {
             "--map-current-user",
             "--net",
         ]);
-        if start_fixture && engine == Engine::LocalProxy {
+        if let Some(process_fixture) = fixture
+            && engine == Engine::LocalProxy
+        {
             // A CLI probe may have left a Wine server in a different netns.
             self.stop_probe_server().map_err(|e| e.to_string())?;
             // Set only the new netns's ping group. Drop namespace capabilities
@@ -488,11 +490,16 @@ impl Client {
                 "-ec",
                 r#"
                 ip link set lo up || exit 125
+                if [ "$1" != start_fixture ]; then
+                    ip addr add 192.0.2.2/32 dev lo || exit 125
+                fi
+                shift
                 gid=$(id -g)
                 echo "$gid $gid" > /proc/sys/net/ipv4/ping_group_range || exit 125
                 exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all "$@"
             "#,
                 "process-fixture",
+                process_fixture,
             ]);
         } else {
             command.arg("--");
@@ -505,9 +512,9 @@ impl Client {
             &settings.wineserver,
         );
         configure_compat(&mut command, &self.root, &loader, engine);
-        if start_fixture {
+        if let Some(fixture) = fixture {
             command
-                .arg("start_fixture")
+                .arg(fixture)
                 .env("WINEDLLOVERRIDES", "mscoree,mshtml,winedbg=");
         }
         let output = match cancelled {
@@ -652,7 +659,7 @@ impl Client {
     }
 
     fn load(&self, engine: Engine) -> Result<Probe, String> {
-        let (output, compatibility) = self.run_probe(engine, false, None)?;
+        let (output, compatibility) = self.run_probe(engine, None, None)?;
         let result = String::from_utf8_lossy(&output.stdout);
         let has = |key: &str| result.lines().any(|line| line.trim_end() == key);
         let dll_loaded = has("loaded=1");
@@ -800,6 +807,26 @@ fn configure_compat(command: &mut Command, directory: &Path, loader: &Path, engi
 mod tests {
     use super::*;
     use uu_linux_hybrid::control::RouteNodeSession;
+
+    #[test]
+    #[ignore = "requires installed process engine, Wine and user/network namespaces"]
+    fn process_rules_distinguish_direct_and_node_traffic() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let store = crate::components::Components::configured()?;
+        let (source, _lease) = store.probe_source()?;
+        let scratch = crate::components::test_scratch("process-rules");
+        let client = Client::at(scratch.0.clone(), source)?;
+        let engine = Engine::LocalProxy;
+        for fixture in ["unmatched_fixture", "rules_fixture"] {
+            let result = client.run_probe(engine, Some(fixture), Some(&AtomicBool::new(false)));
+            client.stop_probe_server()?;
+            let (output, _) = result?;
+            let report =
+                Client::start_result(engine, &output).map_err(|e| format!("{fixture}: {e}"))?;
+            assert!(report.passed(engine));
+        }
+        Ok(())
+    }
 
     #[test]
     fn process_start_requires_the_reported_port_both_echoes_stop_and_clean_exit() {

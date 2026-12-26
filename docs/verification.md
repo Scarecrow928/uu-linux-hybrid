@@ -152,6 +152,16 @@ cargo test --locked --offline --bin uu-linux-hybrid-controld tun::sni_tests::sni
 
 真实首装需要联网。用空数据目录从网页启动一次下载，核对版本、安装、提取、验证和启用。重启后应能离线读取目录。
 
+### 进程引擎分流回归
+
+使用本机已安装的兼容 DLL、Wine 和独立的用户与网络命名空间。无需登录、hostd 或外网。
+
+```sh
+cargo test --locked --offline --bin uu-linux-hybrid-controld wine::tests::process_rules_distinguish_direct_and_node_traffic -- --ignored --exact
+```
+
+测试在隔离回环接口上添加 `192.0.2.2/32`，用真实 Wine PID 分别验证进程名匹配与不匹配。白名单只包含 25565，25566 为直连对照。TCP、UDP 均须在预期端收到数据，另一端保持安静。该测试只验证 DLL 分流。真实验收还需确认官方授权、原始规则、节点收发、游戏响应和退出清理，不能以回环成功或端口已监听代替。
+
 ## 官方运行基准
 
 1. 写明待验证假设，先查[已有证据](research.md)。匹配官方与本地的构建号、游戏 ID、区服、模式和节点端点。不同查询的节点 ID 可能变化。
