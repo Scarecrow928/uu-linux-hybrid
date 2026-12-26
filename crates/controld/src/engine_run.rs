@@ -343,7 +343,8 @@ impl Guard {
             )],
         );
         self.run.slot.lock().unwrap().receiver = session.metrics.take();
-        while !self.cancel_flag().load(Ordering::Acquire) && session.running()? {
+        while !self.cancel_flag().load(Ordering::Acquire) {
+            session.check_running()?;
             self.publish_routing(session, op);
             let Ok(command) = self.commands.recv_timeout(Duration::from_millis(120)) else {
                 continue;

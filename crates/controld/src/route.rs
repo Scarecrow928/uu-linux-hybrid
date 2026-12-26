@@ -353,11 +353,9 @@ impl Namespace {
                 terminate(&mut curl);
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            let running = self.running();
-            if !matches!(&running, Ok(true)) {
+            if let Err(error) = self.check_running() {
                 terminate(&mut curl);
-                running?;
-                return Err(io::Error::other("加速会话在宿主机检测期间退出"));
+                return Err(error);
             }
             thread::sleep(Duration::from_millis(50));
         }
@@ -457,7 +455,7 @@ impl Namespace {
         }
     }
 
-    pub fn running(&mut self) -> io::Result<bool> {
+    pub fn check_running(&mut self) -> io::Result<()> {
         let worker_running = self.worker.try_wait()?.is_none();
         if !worker_running && self.worker_failure.is_none() {
             // A worker can report a failure while the controller is idle between probes.
@@ -472,12 +470,20 @@ impl Namespace {
         if let Some(reason) = self.worker_failure {
             return Err(io::Error::other(reason));
         }
+        if !worker_running {
+            return Err(io::Error::other("隔离路由引擎意外退出"));
+        }
         if let Some(helper) = self.host.as_mut()
             && !helper.running()?
         {
-            return Ok(false);
+            return Err(io::Error::other("宿主机网络接入意外停止"));
         }
-        Ok(worker_running && self.uplink.as_mut().unwrap().try_wait()?.is_none())
+        if let Some(status) = self.uplink.as_mut().unwrap().try_wait()? {
+            return Err(io::Error::other(format!(
+                "隔离网络出口意外退出（{status}）"
+            )));
+        }
+        Ok(())
     }
 
     pub fn stop(&mut self) -> io::Result<()> {
@@ -657,19 +663,8 @@ pub use uu_linux_hybrid_hostd::read_command;
 mod tests {
     use super::*;
 
-    #[test]
-    fn reports_node_authorization_rejection_before_engine_start() {
-        let mut worker = Command::new("/bin/sh")
-            .args([
-                "-c",
-                "printf '%s\n' \"$1\"; exit 1",
-                "fixture",
-                "node_control_start_rejected 1 1",
-            ])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut session = Namespace {
+    fn fixture(mut worker: Child) -> Namespace {
+        Namespace {
             component_build: 5263,
             targets: Default::default(),
             _component_lease: None,
@@ -682,7 +677,48 @@ mod tests {
             network: None,
             metrics: None,
             worker_failure: None,
-        };
+        }
+    }
+
+    #[test]
+    fn unexpected_exit_is_not_a_successful_stop() {
+        let mut worker = fixture(Command::new("true").stdout(Stdio::piped()).spawn().unwrap());
+        worker.worker.wait().unwrap();
+        assert!(
+            worker
+                .check_running()
+                .unwrap_err()
+                .to_string()
+                .contains("路由引擎意外退出")
+        );
+
+        let mut session = fixture(
+            Command::new("sleep")
+                .arg("20")
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        session.uplink = Some(Command::new("false").spawn().unwrap());
+        session.uplink.as_mut().unwrap().wait().unwrap();
+        assert!(
+            session
+                .check_running()
+                .unwrap_err()
+                .to_string()
+                .contains("网络出口意外退出")
+        );
+    }
+
+    #[test]
+    fn reports_node_authorization_rejection_before_engine_start() {
+        let mut session = fixture(
+            Command::new("/bin/sh")
+                .args(["-c", "echo 'node_control_start_rejected 1 1'; exit 1"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
         let error = session.wait_ready(&AtomicBool::new(false)).unwrap_err();
         let rejection = error
             .get_ref()
@@ -699,7 +735,7 @@ mod tests {
             (CAPTURE_FAILED, CAPTURE_FAILED_REASON),
         ] {
             for read_during_probe in [false, true] {
-                let mut worker = Command::new("/bin/sh")
+                let worker = Command::new("/bin/sh")
                     .args([
                         "-c",
                         "printf '%s\\n' \"$@\"; exit 1",
@@ -711,20 +747,7 @@ mod tests {
                     .stdout(Stdio::piped())
                     .spawn()
                     .unwrap();
-                let mut session = Namespace {
-                    component_build: 5263,
-                    targets: Default::default(),
-                    _component_lease: None,
-                    input: None,
-                    output: BufReader::new(worker.stdout.take().unwrap()),
-                    worker,
-                    uplink: None,
-                    host: None,
-                    live_route: false,
-                    network: None,
-                    metrics: None,
-                    worker_failure: None,
-                };
+                let mut session = fixture(worker);
                 if read_during_probe {
                     let cancel = AtomicBool::new(false);
                     let timeout = Duration::from_secs(2);
@@ -735,7 +758,7 @@ mod tests {
                     );
                 }
                 assert!(!session.worker.wait().unwrap().success());
-                assert_eq!(session.running().unwrap_err().to_string(), reason);
+                assert_eq!(session.check_running().unwrap_err().to_string(), reason);
             }
         }
     }

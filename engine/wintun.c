@@ -23,6 +23,15 @@ typedef struct {
 static volatile LONG capture_failed;
 static BOOL notify_host(char event);
 
+/* The session report is replayed over a pipe at shutdown. Bound it by
+   event kinds, independently of the number of connections and DNS requests. */
+static void report_once(LONG *flag, const char *label) {
+    if (InterlockedCompareExchange(flag, 1, 0) == 0) {
+        puts(label);
+        fflush(stdout);
+    }
+}
+
 EXPORT void WINAPI UURouteLog(const char *message) {
     const char *event = strstr(message, " [APP] ");
     if (event == NULL) event = strstr(message, " [ERR] ");
@@ -30,24 +39,21 @@ EXPORT void WINAPI UURouteLog(const char *message) {
     event += sizeof(" [APP] ") - 1;
     if (strncmp(event, "pcap ", sizeof("pcap ") - 1) == 0 &&
         strstr(event, " get dns request: ") != NULL) {
-        puts("dns_rule=matched");
-        fflush(stdout);
+        static LONG reported_match;
+        report_once(&reported_match, "dns_rule=matched");
         return;
     }
     if (strncmp(event, "cid ", sizeof("cid ") - 1) == 0 &&
         strstr(event, " resolve domain dst to fake ip ") != NULL &&
         strstr(event, " but no local/remote ip, close") != NULL) {
-        puts("dns_resolution=destination_missing");
-        fflush(stdout);
+        static LONG reported_missing;
+        report_once(&reported_missing, "dns_resolution=destination_missing");
         return;
     }
     if (strncmp(event, "ignore tcp packet to ", sizeof("ignore tcp packet to ") - 1) == 0 &&
         strstr(event, " have no remote ips yet") != NULL) {
         static LONG reported_remote_dns;
-        if (InterlockedCompareExchange(&reported_remote_dns, 1, 0) == 0) {
-            puts("dns_resolution=remote_pending");
-            fflush(stdout);
-        }
+        report_once(&reported_remote_dns, "dns_resolution=remote_pending");
         return;
     }
     if (strncmp(event, "udp channel closed: addr = ", sizeof("udp channel closed: addr = ") - 1) == 0 &&
@@ -58,13 +64,13 @@ EXPORT void WINAPI UURouteLog(const char *message) {
             char *end;
             unsigned long received = strtoul(stats, &end, 10);
             if (end != stats && received > 0) {
-                puts("dns_transport=received");
-                fflush(stdout);
+                static LONG reported_received;
+                report_once(&reported_received, "dns_transport=received");
             }
         }
         return;
     }
-    const struct {
+    static const struct {
         const char *prefix;
         const char *label;
     } labels[] = {
@@ -88,13 +94,13 @@ EXPORT void WINAPI UURouteLog(const char *message) {
         { "getaddrinfo get dns response: ", "dns_resolution=local" },
         { "get remote dns response: ", "dns_resolution=remote" },
     };
+    static LONG reported[ARRAYSIZE(labels)];
     for (unsigned i = 0; i < ARRAYSIZE(labels); ++i) {
         if (strncmp(event, labels[i].prefix, strlen(labels[i].prefix)) == 0) {
             if (strcmp(labels[i].label, "dns_capture=failed") == 0 &&
                 !InterlockedExchange(&capture_failed, 1))
                 notify_host('X');
-            puts(labels[i].label);
-            fflush(stdout);
+            report_once(&reported[i], labels[i].label);
             return;
         }
     }

@@ -256,6 +256,7 @@ BOOL run_route(HMODULE engine, FARPROC address, stop_engine stop,
                 destroy(config);
                 return FALSE;
             }
+            BOOL reported[2] = {FALSE, FALSE};
             int command;
             while ((command = fgetc(stdin)) == '0' || command == '1') {
                 union { FARPROC proc; void (__cdecl *typed)(void); } update = {
@@ -268,8 +269,11 @@ BOOL run_route(HMODULE engine, FARPROC address, stop_engine stop,
                     return FALSE;
                 }
                 update.typed();
-                puts(command == '1' ? "domain_hook=enabled" : "domain_hook=disabled");
-                fflush(stdout);
+                if (!reported[command - '0']) {
+                    reported[command - '0'] = TRUE;
+                    puts(command == '1' ? "domain_hook=enabled" : "domain_hook=disabled");
+                    fflush(stdout);
+                }
             }
         } else {
             (void)fgetc(stdin);
