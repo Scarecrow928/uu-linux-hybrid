@@ -73,10 +73,9 @@ impl HostLink {
         ])?;
         // PID-derived names can be reused after a crash. Tag this veth before
         // bringing it up so cleanup can distinguish it from a replacement.
-        if let Err(error) = ip(&["link", "set", "dev", &name, "alias", &Self::alias(id)]) {
-            let _ = ip(&["link", "del", "dev", &name]);
-            return Err(error);
-        }
+        // If tagging fails, let teardown of the worker namespace remove the
+        // peer. Never delete an unverified link by its name alone.
+        ip(&["link", "set", "dev", &name, "alias", &Self::alias(id)])?;
         let link = Self {
             name,
             lease: Some(id),
