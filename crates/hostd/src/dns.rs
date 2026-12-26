@@ -15,7 +15,9 @@ use socket2::{Domain, Protocol, Socket, Type};
 
 pub const ENGINE_DNS_PORT: u16 = 5300;
 const HEADER: usize = 12;
-pub const MAX_PACKET: usize = 4096;
+// UDP discards bytes beyond the receive buffer without setting DNS's TC bit.
+// EDNS clients can advertise more than 4096 bytes. Keep the whole datagram.
+pub const MAX_PACKET: usize = u16::MAX as usize;
 
 #[derive(Clone, Copy)]
 pub struct Question {

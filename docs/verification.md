@@ -25,7 +25,7 @@ PLAYWRIGHT_CHROMIUM_PATH=/usr/bin/chromium npm --prefix web test -- --workers=1
 
 构建后以普通用户运行上面的 `target/debug/uu-linux-hybrid-controld --check-host-link`。需要支持用户命名空间的 Linux、可读写的 `/dev/net/tun`、unshare、iproute2 和 nftables。无需登录、安装 hostd 或连接官方节点。
 
-[测试入口](../crates/controld/src/host_link.rs) 自动创建隔离网络、本地 DNS 和合成引擎。激活后检查 `route.example` 解析到 `198.51.100.17`，并通过 TUN 收发 UDP 42000 回显。`retry.example` 的首选解析器返回 SERVFAIL，必须由备用解析器返回 127.0.0.3。辅助进程被杀后，先检查旧网卡仍在时 DNS 已恢复且网卡和租约仍保留，再检查完整清理。启动中断在激活前测试。模拟同名网卡替换时，清理程序应保留替代网卡和租约，待替代网卡移除后再完成清理。其余场景覆盖正常停止、控制连接断开、引擎退出和辅助进程被杀。退出码为 0 表示全部通过。
+[测试入口](../crates/controld/src/host_link.rs) 自动创建隔离网络、本地 DNS 和合成引擎。激活后检查 `route.example` 解析到 `198.51.100.17`，并通过 TUN 收发 UDP 42000 回显。带 EDNS 填充的 4140 字节查询和应答应完整转发。`retry.example` 的首选解析器返回 SERVFAIL，必须由备用解析器返回 127.0.0.3。辅助进程被杀后，先检查旧网卡仍在时 DNS 已恢复且网卡和租约仍保留，再检查完整清理。启动中断在激活前测试。模拟同名网卡替换时，清理程序应保留替代网卡和租约，待替代网卡移除后再完成清理。其余场景覆盖正常停止、控制连接断开、引擎退出和辅助进程被杀。退出码为 0 表示全部通过。
 
 辅助进程被杀时，测试程序直接调用租约清理函数。真实套接字授权和 systemd 的 `ExecStopPost` 需[单独验收](#systemd-授权与回滚)。
 

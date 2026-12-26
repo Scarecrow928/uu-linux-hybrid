@@ -264,6 +264,7 @@ fn fixture_exchange(child: &mut Child, exit: FixtureExit) -> io::Result<()> {
         }
     }
     assert_udp_reuse(&browser_dns, 2, FIXTURE_ADDR)?;
+    assert_padded_dns(&browser_dns)?;
     assert_dns("workstation", false, &ordinary_addr)?;
     assert_dns("ordinary.example", false, &ordinary_addr)?;
     assert_dns("retry.example", false, &BACKUP_DNS.to_string())?;
@@ -371,6 +372,26 @@ fn assert_udp_reuse(socket: &UdpSocket, id: u8, address: Ipv4Addr) -> io::Result
     Ok(())
 }
 
+// The direct resolver echoes EDNS padding to exercise both UDP receive paths.
+fn assert_padded_dns(socket: &UdpSocket) -> io::Result<()> {
+    let mut packet = vec![0, 4, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1];
+    packet.extend_from_slice(b"\x03pad\x07example\x00\x00\x01\x00\x01");
+    // OPT, 8192 byte payload, padding option containing 4096 zeroes.
+    packet.extend_from_slice(&[0, 0, 41, 32, 0, 0, 0, 0, 0, 16, 4, 0, 12, 16, 0]);
+    packet.resize(packet.len() + 4096, 0);
+    socket.send(&packet)?;
+    packet[2] |= 0x80;
+    let mut reply = [0; 8192];
+    let count = socket.recv(&mut reply)?;
+    if reply[..count] != packet {
+        return Err(io::Error::other(format!(
+            "DNS 转发截断 EDNS 数据（预期 {} 字节，收到 {count} 字节）",
+            packet.len()
+        )));
+    }
+    Ok(())
+}
+
 fn assert_dns(host: &str, tcp: bool, expected: &str) -> io::Result<()> {
     let mut dig = Command::new("dig");
     dig.args([
@@ -397,7 +418,7 @@ fn assert_dns(host: &str, tcp: bool, expected: &str) -> io::Result<()> {
 
 fn spawn_fixture_dns(listener: UdpSocket, engine: bool) {
     thread::spawn(move || {
-        let mut packet = [0; crate::host_dns::MAX_PACKET];
+        let mut packet = [0; 8192];
         while let Ok((size, source)) = listener.recv_from(&mut packet) {
             let query = &packet[..size];
             let Some(question) = crate::host_dns::Question::parse(query) else {
@@ -409,6 +430,12 @@ fn spawn_fixture_dns(listener: UdpSocket, engine: bool) {
             }
             if engine && !question.name_is(query, b"\x05route\x07example\x00") {
                 let _ = listener.send_to(&question.reply(query, &[]), source);
+                continue;
+            }
+            if question.name_is(query, b"\x03pad\x07example\x00") {
+                let mut reply = query.to_vec();
+                reply[2] |= 0x80;
+                let _ = listener.send_to(&reply, source);
                 continue;
             }
             let local = listener.local_addr().unwrap().ip();
