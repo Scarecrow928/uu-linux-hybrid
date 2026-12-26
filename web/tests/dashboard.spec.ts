@@ -548,6 +548,44 @@ test('区服无可用节点时提示切换区服', async ({ page }) => {
   await expect(page.getByRole('button', { name: '自动加速' })).toBeDisabled()
 })
 
+test('跨窗口退出时丢弃旧区服应答，不再请求节点', async ({ page }) => {
+  const backend = await fixture(page, { account: { ...signedOut, authenticated: true } })
+  let release!: () => void
+  const delayed = new Promise<void>(resolve => { release = resolve })
+  await page.route('**/api/games/steam/zones', async route => {
+    await delayed
+    await route.fulfill({ json: [{ name: '旧区服', servers: [{ sid: 'old', name: '旧区服' }] }] })
+  })
+  const request = page.waitForRequest('**/api/games/steam/zones')
+  await page.goto('/#game/steam')
+  await request
+  backend.state.account = signedOut
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await expect(page.getByText('登录后可查看区服和节点延迟。')).toBeVisible()
+  const response = page.waitForResponse('**/api/games/steam/zones')
+  release()
+  await (await response).finished()
+  await page.unroute('**/api/games/steam/zones')
+  backend.state.account = { ...signedOut, authenticated: true }
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await expect(page.locator('#zone-select')).toContainText('智能匹配')
+  await expect(page.getByRole('button', { name: '自动加速' })).toBeEnabled()
+  expect(backend.actions).toEqual(['games/steam/profile'])
+})
+
+test('刷新已被淘汰的区服缓存，单区服不提示切换', async ({ page }) => {
+  const backend = await fixture(page, { emptyNodes: true, account: { ...signedOut, authenticated: true } })
+  await page.goto('/#game/steam')
+  await expect(page.getByText(/可以试试其他区服/)).toBeVisible()
+  await page.route('**/api/games/steam/zones', route => route.request().method() === 'GET'
+    ? route.fulfill({ contentType: 'application/json', body: 'null' })
+    : route.fulfill({ json: [{ name: '新区服', servers: [{ sid: 'new', name: '新区服' }] }] }))
+  await page.getByRole('button', { name: '刷新节点' }).click()
+  await expect(page.locator('#zone-select')).toContainText('新区服')
+  await expect(page.getByText('这款游戏暂无可用路由节点。')).toBeVisible()
+  expect(backend.actions).toEqual(['games/steam/profile', 'games/steam/profile'])
+})
+
 test('设置页展示生效配置、复制路径与构建信息，手机可切换主题', async ({ page, context }) => {
   await fixture(page, { build: null })
   await context.grantPermissions(['clipboard-read', 'clipboard-write'])

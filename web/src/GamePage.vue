@@ -37,7 +37,7 @@ const phase = computed(() => {
 })
 const canStart = computed(() => nodes.value?.can_auto_select && canStartAcceleration.value && !loading.value)
 const isAuthenticated = computed(() => account.value?.authenticated === true)
-let disposed = false
+let generation = 0
 let detailRequest = 0
 const catalogId = (() => {
   try { return decodeURIComponent(props.id) } catch { return '' }
@@ -47,58 +47,62 @@ onMounted(async () => {
   try { game.value = await api<Game>(`catalog/${encodeURIComponent(catalogId)}`) }
   catch (e) { gameError.value = message(e) }
 })
-onUnmounted(() => { disposed = true; detailRequest++ })
+onUnmounted(() => { generation++; detailRequest++ })
 
-watch([game, canQueryNodes], ([selected, loggedIn], [, previous]) => {
-  if (selected && loggedIn && !nodes.value) void reload()
-  if (previous && !loggedIn) {
-    nodes.value = undefined
-    zone.value = ''
-    zones.value = []
-    closeDetail()
-  }
-})
-async function reload(selected?: string, manual = false) {
-  if (!game.value || !canQueryNodes.value || loading.value) return
-  loading.value = true
+watch([game, canQueryNodes], ([selected, available]) => {
+  generation++
+  loading.value = false
   nodes.value = undefined
-  error.value = ''
-  feedback.value = ''
+  zone.value = ''
+  zones.value = []
+  error.value = feedback.value = ''
+  closeDetail()
+  if (selected && available) void reload()
+})
+
+function setZones(groups: Zone[], preferred: string) {
+  let automatic: string | undefined
+  zones.value = groups.flatMap(group => group.servers.map(server => {
+    if (!automatic && [group.name, server.name].some(label => label.trim() === '智能匹配')) automatic = server.sid
+    const label = [group.name, server.name !== group.name && server.name !== '所有服务器' ? server.name : ''].filter(Boolean).join(' · ')
+    return { value: server.sid, label: label || server.sid }
+  }))
+  zone.value = zones.value.some(s => s.value === preferred) ? preferred : automatic || zones.value[0]?.value || ''
+}
+
+// A page can outlive a login and the controller's eight cached game profiles.
+async function reload(options: { selected?: string; manual?: boolean; page?: number } = {}) {
+  const { selected = zone.value, manual, page } = options
+  if (!game.value || !canQueryNodes.value || loading.value) return
+  const current = generation
+  loading.value = true
+  if (!page) nodes.value = undefined
+  error.value = feedback.value = ''
   try {
     await gameQuery(async () => {
-      if (disposed || !canQueryNodes.value) return
-      if (!zones.value.length) {
-        const cached = await api<Zone[] | null>(flight(catalogId, 'zones'))
-        if (disposed) return
-        const groups = cached === null || (manual && !cached.length) ? await api<Zone[]>(flight(catalogId, 'zones'), {}) : cached
-        if (disposed) return
-        let automatic: string | undefined
-        zones.value = groups.flatMap(group => group.servers.map(server => {
-          if (!automatic && [group.name, server.name].some(label => label.trim() === '智能匹配')) automatic = server.sid
-          const label = [group.name, server.name !== group.name && server.name !== '所有服务器' ? server.name : ''].filter(Boolean).join(' · ')
-          return { value: server.sid, label: label || server.sid }
-        }))
-        zone.value = automatic || zones.value[0]?.value || ''
+      if (current !== generation) return
+      if (!page) {
+        if (!zones.value.length || manual) {
+          const cached = await api<Zone[] | null>(flight(catalogId, 'zones'))
+          if (current !== generation) return
+          const groups = cached === null || (manual && !cached.length) ? await api<Zone[]>(flight(catalogId, 'zones'), {}) : cached
+          if (current !== generation) return
+          setZones(groups, selected)
+        } else zone.value = selected
+        if (!zone.value) { error.value = '网易当前没有返回可选区服。'; return }
+        await api(flight(catalogId, 'profile'), { sid: zone.value })
+        if (current !== generation) return
       }
-      if (selected) zone.value = selected
-      if (!zone.value) { error.value = '网易当前没有返回可选区服。'; return }
-      await api(flight(catalogId, 'profile'), { sid: zone.value })
-      if (!disposed) await loadPage(1, zone.value)
+      const params = new URLSearchParams({ sid: zone.value, page: String(page ?? 1) })
+      const result = await api<NodePage>(flight(catalogId, `nodes?${params}`))
+      if (current === generation) nodes.value = result
     })
-  } catch (e) { if (!disposed) error.value = message(e) }
-  finally { loading.value = false }
-}
-async function loadPage(page: number, sid: string) {
-  const result = await api<NodePage>(flight(catalogId, `nodes?${new URLSearchParams({ sid, page: String(page) })}`))
-  if (!disposed && canQueryNodes.value && zone.value === sid) nodes.value = result
-}
-async function paginate(page: number) {
-  if (loading.value || !zone.value) return
-  loading.value = true
-  error.value = ''
-  try { await loadPage(page, zone.value) }
-  catch (e) { if (!disposed) error.value = message(e) }
-  finally { loading.value = false }
+  } catch (e) {
+    if (current === generation) {
+      nodes.value = undefined
+      error.value = message(e)
+    }
+  } finally { if (current === generation) loading.value = false }
 }
 async function start(node?: Node) {
   const selected = nodes.value
@@ -163,10 +167,10 @@ function loadLabel(node: Node) {
         <h2>加速设置</h2>
         <template v-if="isAuthenticated">
           <label v-if="canQueryNodes" for="zone-select">区服</label>
-          <NSelect v-if="canQueryNodes" id="zone-select" :value="zone || null" :options="zones" :loading="loading" :disabled="loading || Boolean(pendingGame)" placeholder="等待区服列表" @update:value="value => reload(value)" />
+          <NSelect v-if="canQueryNodes" id="zone-select" :value="zone || null" :options="zones" :loading="loading" :disabled="loading || Boolean(pendingGame)" placeholder="等待区服列表" @update:value="selected => reload({ selected })" />
           <NButton v-if="activeHere" type="error" secondary :disabled="!canStopAcceleration" @click="stop">{{ !canStopAcceleration ? '停止中' : '停止加速' }}</NButton>
           <NButton v-else type="primary" :loading="starting" :disabled="!canStart" @click="start()"><template #icon><Zap :size="16" /></template>自动加速</NButton>
-          <NButton v-if="canQueryNodes" :disabled="loading || Boolean(pendingGame)" @click="reload(undefined, true)"><template #icon><RefreshCw :size="16" /></template>刷新节点</NButton>
+          <NButton v-if="canQueryNodes" :disabled="loading || Boolean(pendingGame)" @click="reload({ manual: true })"><template #icon><RefreshCw :size="16" /></template>刷新节点</NButton>
           <div v-if="phase" class="acceleration-progress" role="status">
             <div class="progress-heading"><strong>{{ phase.step }}/3</strong> {{ phase.label }}</div>
             <div class="progress-segments" aria-hidden="true"><span v-for="step in 3" :key="step" :class="{ filled: step <= phase.step }"></span></div>
@@ -187,7 +191,7 @@ function loadLabel(node: Node) {
         <p v-else-if="loading && !nodes" class="empty" role="status">正在查询区服与节点…</p>
         <p v-else-if="!isAuthenticated" class="empty">登录后可查看区服和节点延迟。</p>
         <p v-else-if="!canQueryNodes" class="notice">当前组件没有可用于加速的引擎。<a href="#components">查看组件兼容性</a></p>
-        <p v-else-if="nodes && !nodes.nodes.length" class="notice">当前区服暂无可用路由节点，可以试试其他区服。</p>
+        <p v-else-if="nodes && !nodes.nodes.length" class="notice">{{ zones.length > 1 ? '当前区服暂无可用路由节点，可以试试其他区服。' : '这款游戏暂无可用路由节点。' }}</p>
         <div v-if="nodes?.nodes.length" class="node-list">
           <div class="node-row node-labels" aria-hidden="true"><span>节点</span><span>延迟</span><span>模式</span><span>负载</span><span></span></div>
           <button v-for="node in nodes.nodes" :key="node.index" type="button" class="node-row" @click="copied = false; openNode(node)">
@@ -196,7 +200,7 @@ function loadLabel(node: Node) {
             <span>{{ modes[node.mode || ''] || node.mode || '未知' }}</span><span>{{ loadLabel(node) }}</span><ChevronRight :size="16" />
           </button>
         </div>
-        <div v-if="nodes && nodes.pages > 1" class="pagination"><NPagination :page="nodes.page" :page-count="nodes.pages" :page-slot="5" :disabled="loading" @update:page="paginate" /></div>
+        <div v-if="nodes && nodes.pages > 1" class="pagination"><NPagination :page="nodes.page" :page-count="nodes.pages" :page-slot="5" :disabled="loading" @update:page="page => reload({ page })" /></div>
       </section>
     </div>
     <NModal :show="Boolean(detail)" preset="card" class="node-modal" :title="detail?.name || '节点详情'" @update:show="!$event && closeDetail()">

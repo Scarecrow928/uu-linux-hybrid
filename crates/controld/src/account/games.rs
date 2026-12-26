@@ -193,8 +193,8 @@ struct NodeDetailQuery {
 
 #[derive(Serialize)]
 struct Nodes {
-    sid: Option<String>,
-    revision: Option<u64>,
+    sid: String,
+    revision: u64,
     nodes: Vec<Candidate>,
     can_auto_select: bool,
     total: usize,
@@ -258,8 +258,9 @@ async fn game_nodes(
         .games
         .game(&gid)
         .and_then(|game| game.profile.as_ref())
-        .filter(|profile| query.sid.as_ref().is_none_or(|sid| sid == &profile.sid));
-    let nodes = profile.map_or(&[][..], |cached| cached.candidates.as_slice());
+        .filter(|profile| query.sid.as_ref().is_none_or(|sid| sid == &profile.sid))
+        .ok_or_else(|| (StatusCode::CONFLICT, "区服配置已变更，请刷新节点。".into()))?;
+    let nodes = &profile.candidates;
     let can_auto_select = !nodes.is_empty();
     let total = nodes.len();
     let pages = total.div_ceil(PAGE_SIZE).max(1);
@@ -267,8 +268,8 @@ async fn game_nodes(
     let start = (page - 1) * PAGE_SIZE;
     let nodes = nodes.iter().skip(start).take(PAGE_SIZE).cloned().collect();
     Ok(Json(Nodes {
-        sid: profile.map(|cached| cached.sid.clone()),
-        revision: profile.map(|cached| cached.revision),
+        sid: profile.sid.clone(),
+        revision: profile.revision,
         nodes,
         can_auto_select,
         total,
