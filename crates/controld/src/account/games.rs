@@ -23,7 +23,6 @@ const MAX_CACHED_GAMES: usize = 8;
 #[derive(Default)]
 pub(super) struct Cache {
     configs: VecDeque<GameConfig>,
-    next_revision: u64,
     catalog: Option<Arc<Catalog>>,
 }
 
@@ -371,10 +370,9 @@ async fn game_profile(
             let profile = state.query_control(&op, |control| control.profile(&gid, &input.sid))?;
             state.ensure_current_component(&component)?;
             let summary = profile.summary();
-            state.games.next_revision += 1;
             let cached = CachedProfile::new(
                 input.sid,
-                state.games.next_revision,
+                crate::engine_run::next_id(),
                 profile,
                 component.can_accelerate(),
             );

@@ -1,11 +1,11 @@
 use std::{
     io,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::oneshot;
 use uu_linux_hybrid_hostd::protocol::{Event, Request, Routing, Source, State};
@@ -16,6 +16,19 @@ use crate::{
     journal::{Operation, Outcome, Step},
     route::Namespace,
 };
+
+// Tabs survive controller restarts. Start the sequence at Unix microseconds
+// so stale session IDs and profile revisions do not immediately repeat.
+// These are JS-safe comparison values, never authorization credentials.
+pub(crate) fn next_id() -> u64 {
+    static NEXT: LazyLock<AtomicU64> = LazyLock::new(|| {
+        let elapsed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        AtomicU64::new(elapsed.as_micros() as u64)
+    });
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Clone, Default)]
 pub struct EngineRun {
@@ -36,7 +49,6 @@ struct Slot {
     failure: Option<Failure>,
     receiver: Option<std::os::unix::net::UnixDatagram>,
     shutting_down: bool,
-    last_id: u64,
     metrics: Option<crate::metrics::Metrics>,
     active: Option<Activity>,
     commands: Option<SyncSender<SessionCommand>>,
@@ -115,12 +127,12 @@ impl EngineRun {
             return None;
         }
         slot.failure = None;
-        slot.last_id += 1;
+        let id = next_id();
         let cancel = Arc::new(AtomicBool::new(false));
         let (commands, receiver) = mpsc::sync_channel(1);
         slot.commands = Some(commands);
         slot.active = Some(Activity {
-            id: slot.last_id,
+            id,
             gid,
             game,
             node,
@@ -136,7 +148,7 @@ impl EngineRun {
         });
         Some(Guard {
             run: self.clone(),
-            id: slot.last_id,
+            id,
             cancel,
             commands: receiver,
         })
@@ -430,6 +442,20 @@ impl Drop for Guard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stale_tab_cannot_stop_the_first_session_of_a_new_controller() {
+        let start = |run: &EngineRun| {
+            run.begin("game".into(), "Game".into(), "node".into(), 0, 1, 5267)
+                .unwrap()
+        };
+        let previous_id = start(&EngineRun::default()).id();
+        let restarted = EngineRun::default();
+        let current = start(&restarted);
+        assert!(matches!(restarted.stop(previous_id), Stop::Stale));
+        assert!(!current.cancel_flag().load(Ordering::Acquire));
+        assert!(current.id() < 1 << 53);
+    }
 
     #[test]
     fn group_requests_follow_the_live_host_session() {
