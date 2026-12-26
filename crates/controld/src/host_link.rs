@@ -134,6 +134,7 @@ enum FixtureExit {
     ControllerLost,
     StartupAborted,
     HelperKilled,
+    LinkReplaced,
     WorkerKilled,
 }
 
@@ -151,12 +152,13 @@ pub fn fixture() -> Result<(), Box<dyn std::error::Error>> {
         FixtureExit::ControllerLost,
         FixtureExit::StartupAborted,
         FixtureExit::HelperKilled,
+        FixtureExit::LinkReplaced,
         FixtureExit::WorkerKilled,
     ] {
         fixture_run(exit)?;
     }
     println!(
-        "已验证默认 DNS 分流、正常停止、控制退出、启动中断、引擎退出及辅助进程强制退出后的回滚。"
+        "已验证默认 DNS 分流、正常停止、控制退出、启动中断、引擎退出、辅助进程强制退出和同名网卡保护。"
     );
     Ok(())
 }
@@ -262,6 +264,7 @@ fn fixture_exchange(child: &mut Child, exit: FixtureExit) -> io::Result<()> {
         }
     }
     assert_udp_reuse(&browser_dns, 2, FIXTURE_ADDR)?;
+    assert_dns("workstation", false, &ordinary_addr)?;
     assert_dns("ordinary.example", false, &ordinary_addr)?;
     assert_dns("retry.example", false, &BACKUP_DNS.to_string())?;
     assert_dns("route.example", true, &FIXTURE_ADDR.to_string())?;
@@ -275,7 +278,7 @@ fn fixture_exchange(child: &mut Child, exit: FixtureExit) -> io::Result<()> {
     if &reply[..size] != b"uu-ingress" {
         return Err(io::Error::other("接入链路测试应答不匹配"));
     }
-    if matches!(exit, FixtureExit::HelperKilled) {
+    if matches!(exit, FixtureExit::HelperKilled | FixtureExit::LinkReplaced) {
         let worker = helper.child.as_mut().unwrap();
         worker.kill()?;
         worker.wait()?;
@@ -286,7 +289,27 @@ fn fixture_exchange(child: &mut Child, exit: FixtureExit) -> io::Result<()> {
             return Err(io::Error::other("遗留网卡仍在时应保留租约"));
         }
         assert_dns("route.example", false, &ordinary_addr)?;
-        ip(&["link", "show", "dev", &HostLink::name(record.pid)])?;
+        let name = HostLink::name(record.pid);
+        ip(&["link", "show", "dev", &name])?;
+        if matches!(exit, FixtureExit::LinkReplaced) {
+            // A replacement interface with the same name must survive ExecStopPost.
+            ip(&["link", "del", "dev", &name])?;
+            ip(&[
+                "link",
+                "add",
+                "name",
+                &name,
+                "type",
+                "veth",
+                "peer",
+                "name",
+                "unrelated",
+            ])?;
+            if cleanup_lease(&state).is_ok() || !state.try_exists()? {
+                return Err(io::Error::other("同名网卡不属于本次租约，应保留网卡和租约"));
+            }
+            ip(&["link", "del", "dev", &name])?;
+        }
         cleanup_lease(&state)?;
     } else if matches!(exit, FixtureExit::WorkerKilled) {
         child.kill()?;
@@ -380,6 +403,10 @@ fn spawn_fixture_dns(listener: UdpSocket, engine: bool) {
             let Some(question) = crate::host_dns::Question::parse(query) else {
                 continue;
             };
+            // Like the real engine gateway, ignore unrepresentable QNAMEs.
+            if engine && question.hostname(query).is_none() {
+                continue;
+            }
             if engine && !question.name_is(query, b"\x05route\x07example\x00") {
                 let _ = listener.send_to(&question.reply(query, &[]), source);
                 continue;

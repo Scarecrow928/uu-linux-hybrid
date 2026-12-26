@@ -25,7 +25,7 @@ PLAYWRIGHT_CHROMIUM_PATH=/usr/bin/chromium npm --prefix web test -- --workers=1
 
 构建后以普通用户运行上面的 `target/debug/uu-linux-hybrid-controld --check-host-link`。需要支持用户命名空间的 Linux、可读写的 `/dev/net/tun`、unshare、iproute2 和 nftables。无需登录、安装 hostd 或连接官方节点。
 
-[测试入口](../crates/controld/src/host_link.rs) 自动创建隔离网络、本地 DNS 和合成引擎。激活后检查 `route.example` 解析到 `198.51.100.17`，并通过 TUN 收发 UDP 42000 回显。`retry.example` 的首选解析器返回 SERVFAIL，必须由备用解析器返回 127.0.0.3。辅助进程被杀后，先检查旧网卡仍在时 DNS 已恢复且网卡和租约仍保留，再检查完整清理。启动中断在激活前测试。其余场景覆盖正常停止、控制连接断开、引擎退出和辅助进程被杀。退出码为 0 表示全部通过。
+[测试入口](../crates/controld/src/host_link.rs) 自动创建隔离网络、本地 DNS 和合成引擎。激活后检查 `route.example` 解析到 `198.51.100.17`，并通过 TUN 收发 UDP 42000 回显。`retry.example` 的首选解析器返回 SERVFAIL，必须由备用解析器返回 127.0.0.3。辅助进程被杀后，先检查旧网卡仍在时 DNS 已恢复且网卡和租约仍保留，再检查完整清理。启动中断在激活前测试。模拟同名网卡替换时，清理程序应保留替代网卡和租约，待替代网卡移除后再完成清理。其余场景覆盖正常停止、控制连接断开、引擎退出和辅助进程被杀。退出码为 0 表示全部通过。
 
 辅助进程被杀时，测试程序直接调用租约清理函数。真实套接字授权和 systemd 的 `ExecStopPost` 需[单独验收](#systemd-授权与回滚)。
 
@@ -114,7 +114,7 @@ Docker 单独验证。先用 `UU_HOST_GID=1234 docker compose -f compose.docker.
 1. 用 `getent group uu-linux-hybrid` 查组号。加组前后分别在登录终端运行 `id -G` 和 `systemd-run --user --quiet --wait --pipe --collect id -G`。前者对应原生直连，后者对应用户中继。两处已有目标组即可继续。
 2. 普通用户注销全部会话，等用户管理器退出再登录。用 `loginctl show-user "$USER" -p Linger` 检查驻留设置。启用 linger 时重新登录可能只刷新终端的组，若用户服务仍缺组，保存工作后重启再查。
 3. 检查系统套接字为 root 拥有、专属组可读写、权限 0660。非组员应无法连接。组员提交其他 UID 的工作进程应被拒绝。第二个同 UID 会话也不能抢占首个会话，原会话仍应能收发数据。
-4. 在断网虚拟机中，通过真实 hostd 套接字建立合成会话。建链前、激活后、退出后分别记录 `ip -4 rule`、`ip -4 route show table all`、`nft list tables`、`ip -o link` 和 `/etc/resolv.conf`。按[隔离网络回归](#隔离网络回归)的五种场景核对 DNS、UDP 回显和资源恢复。强制退出时检查对应 hostd 实例的 journal，确认 systemd 执行了清理，随后重新查询原 DNS。
+4. 在断网虚拟机中，通过真实 hostd 套接字建立合成会话。建链前、激活后、退出后分别记录 `ip -4 rule`、`ip -4 route show table all`、`nft list tables`、`ip -o link` 和 `/etc/resolv.conf`。按[隔离网络回归](#隔离网络回归)的各场景核对 DNS、UDP 回显和资源恢复。强制退出时检查对应 hostd 实例的 journal，确认 systemd 执行了清理，随后重新查询原 DNS。
 
 仓库尚未提供通过真实系统单元驱动合成会话的脚本。`--host-link-peer` 是内部子进程，需要隔离网络和控制管道。复现第 3、4 步的会话测试时，可参考 [fixture_exchange](../crates/controld/src/host_link.rs) 的握手顺序，用 `HostHelper::start` 连接实际服务并要求 `UU_HOST_INGRESS=1`。缺少驱动时将这些场景标为未验证。
 

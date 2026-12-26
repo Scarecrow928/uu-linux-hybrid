@@ -65,7 +65,11 @@ impl Question {
             if !name.is_empty() {
                 name.push('.');
             }
-            name.push_str(std::str::from_utf8(&packet[pos + 1..pos + 1 + size]).ok()?);
+            let label = std::str::from_utf8(&packet[pos + 1..pos + 1 + size]).ok()?;
+            if label.contains('.') {
+                return None;
+            }
+            name.push_str(label);
             pos += size + 1;
         }
         valid_host(&name).then_some(name)
@@ -276,6 +280,9 @@ impl Forward {
     fn query(&self, query: &[u8], tcp: bool) -> io::Result<Vec<u8>> {
         if let Some(add_routes) = &self.add_routes
             && let Some(question) = Question::parse(query).filter(|q| q.candidate())
+            // The engine gateway ignores names that cannot be passed to dig.
+            // Forward them directly instead of waiting for an engine timeout.
+            && question.hostname(query).is_some()
         {
             let a = question.query_a(query);
             let engine = SocketAddr::new(crate::PEER.parse().unwrap(), ENGINE_DNS_PORT);
@@ -502,6 +509,19 @@ mod tests {
         message.extend_from_slice(&[0, kind, 0, 1]);
         message
     }
+    #[test]
+    fn a_literal_dot_inside_a_label_is_not_a_domain_separator() {
+        let mut packet = query(1);
+        packet[HEADER] = 12;
+        packet[HEADER + 5] = b'.';
+        assert!(
+            Question::parse(&packet)
+                .unwrap()
+                .hostname(&packet)
+                .is_none()
+        );
+    }
+
     #[test]
     fn accepts_only_the_engine_answer_for_the_current_question() {
         let query = query(1);

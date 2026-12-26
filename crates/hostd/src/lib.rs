@@ -34,6 +34,7 @@ pub fn read_command(input: &mut impl BufRead) -> io::Result<String> {
 // Routes installed through this link are removed by the kernel when either end is deleted.
 pub struct HostLink {
     name: String,
+    lease: Option<u32>,
 }
 
 impl HostLink {
@@ -41,7 +42,7 @@ impl HostLink {
         format!("uuin{pid:x}")
     }
 
-    fn attach(pid: u32, namespace: &fs::File) -> io::Result<Self> {
+    fn attach(pid: u32, id: u32, namespace: &fs::File) -> io::Result<Self> {
         let routes = Command::new("/usr/sbin/ip")
             .args([
                 "-j",
@@ -53,6 +54,9 @@ impl HostLink {
                 "198.18.0.0/30",
             ])
             .output()?;
+        if !routes.status.success() {
+            return Err(io::Error::other("无法确认宿主机接入网段是否可用"));
+        }
         let routes: Vec<serde_json::Value> =
             serde_json::from_slice(&routes.stdout).map_err(io::Error::other)?;
         if routes
@@ -67,23 +71,56 @@ impl HostLink {
             "link", "add", "name", &name, "type", "veth", "peer", "name", PEER_LINK, "netns",
             &target,
         ])?;
-        let link = Self { name };
+        // PID-derived names can be reused after a crash. Tag this veth before
+        // bringing it up so cleanup can distinguish it from a replacement.
+        if let Err(error) = ip(&["link", "set", "dev", &name, "alias", &Self::alias(id)]) {
+            let _ = ip(&["link", "del", "dev", &name]);
+            return Err(error);
+        }
+        let link = Self {
+            name,
+            lease: Some(id),
+        };
         ip(&["addr", "add", &format!("{HOST}/30"), "dev", &link.name])?;
         ip(&["link", "set", "dev", &link.name, "up"])?;
         Ok(link)
     }
-    fn remove(&self) -> io::Result<()> {
-        Self::remove_named(&self.name)
+
+    fn alias(id: u32) -> String {
+        format!("uu-linux-hybrid-{id}")
     }
 
-    fn remove_named(name: &str) -> io::Result<()> {
-        if let Err(error) = ip(&["link", "del", "dev", name]) {
-            let status = Command::new("/usr/sbin/ip")
-                .args(["link", "show", "dev", name])
-                .output()?;
-            if status.status.success() {
-                return Err(error);
-            }
+    fn remove(&mut self) -> io::Result<()> {
+        if let Some(id) = self.lease.take() {
+            Self::remove_named(&self.name, id)?;
+        }
+        Ok(())
+    }
+
+    fn lookup(name: &str) -> io::Result<Option<serde_json::Value>> {
+        let output = Command::new("/usr/sbin/ip")
+            .args(["-j", "-d", "link", "show"])
+            .output()?;
+        if !output.status.success() {
+            return Err(io::Error::other("无法确认宿主机网卡状态"));
+        }
+        let links: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout)?;
+        Ok(links.into_iter().find(|link| link["ifname"] == name))
+    }
+
+    fn remove_named(name: &str, id: u32) -> io::Result<()> {
+        let Some(link) = Self::lookup(name)? else {
+            return Ok(());
+        };
+        if link["linkinfo"]["info_kind"] != "veth" || link["ifalias"] != Self::alias(id) {
+            return Err(io::Error::other(format!(
+                "网卡 {name} 不属于当前租约，已保留"
+            )));
+        }
+        if let Err(error) = ip(&["link", "del", "dev", name])
+            && Self::lookup(name)?.is_some()
+        {
+            return Err(error);
         }
         Ok(())
     }
@@ -182,7 +219,9 @@ impl PolicyRoutes {
     }
 
     fn stop(&self) -> io::Result<()> {
-        self.destinations.lock().unwrap().take();
+        if self.destinations.lock().unwrap().take().is_none() {
+            return Ok(());
+        }
         Self::remove_rule(&self.table, &self.user)
     }
 
@@ -201,6 +240,9 @@ impl PolicyRoutes {
             let output = Command::new("/usr/sbin/ip")
                 .args(["-j", "rule", "show"])
                 .output()?;
+            if !output.status.success() {
+                return result;
+            }
             let rules: Vec<serde_json::Value> =
                 serde_json::from_slice(&output.stdout).map_err(io::Error::other)?;
             let table_number: u64 = table.parse().map_err(io::Error::other)?;
@@ -289,8 +331,10 @@ pub fn nft(config: &str) -> io::Result<()> {
         .args(["-f", "-"])
         .stdin(Stdio::piped())
         .spawn()?;
-    child.stdin.take().unwrap().write_all(config.as_bytes())?;
-    if !child.wait()?.success() {
+    let written = child.stdin.take().unwrap().write_all(config.as_bytes());
+    let status = child.wait()?;
+    written?;
+    if !status.success() {
         return Err(io::Error::other("无法应用隔离或分流防火墙规则"));
     }
     Ok(())
@@ -387,15 +431,8 @@ pub fn cleanup_lease(path: &Path) -> io::Result<()> {
 // A stale PID may now refer to an unrelated interface. Remove only the
 // lease-specific rules and require the old link to be gone before proceeding.
 pub fn recover_lease(path: &Path) -> io::Result<()> {
-    cleanup_with(path, |name| {
-        let output = Command::new("/usr/sbin/ip")
-            .args(["-j", "link", "show"])
-            .output()?;
-        if !output.status.success() {
-            return Err(io::Error::other("无法确认宿主机网卡状态"));
-        }
-        let links: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout)?;
-        if links.iter().any(|link| link["ifname"] == name) {
+    cleanup_with(path, |name, _| {
+        if HostLink::lookup(name)?.is_some() {
             return Err(io::Error::other(format!(
                 "上次网络回滚未完成，请检查 {name} 和 {}",
                 path.display()
@@ -405,7 +442,10 @@ pub fn recover_lease(path: &Path) -> io::Result<()> {
     })
 }
 
-fn cleanup_with(path: &Path, finish_link: impl FnOnce(&str) -> io::Result<()>) -> io::Result<()> {
+fn cleanup_with(
+    path: &Path,
+    finish_link: impl FnOnce(&str, u32) -> io::Result<()>,
+) -> io::Result<()> {
     let LeaseRecord { pid, uid, id } = match fs::read(path) {
         Ok(data) => serde_json::from_slice(&data)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -414,7 +454,7 @@ fn cleanup_with(path: &Path, finish_link: impl FnOnce(&str) -> io::Result<()>) -
     let game = game_routes::cleanup(id);
     let dns = DnsRedirect::remove(&DnsRedirect::table(id));
     let routes = PolicyRoutes::remove_rule(&PolicyRoutes::table(id), &format!("{uid}-{uid}"));
-    let link = finish_link(&HostLink::name(pid));
+    let link = finish_link(&HostLink::name(pid), id);
     game.and(dns).and(routes).and(link)?;
     fs::remove_file(path)
 }
@@ -614,9 +654,10 @@ pub fn lease(
         )?;
         fs::rename(candidate, state)?;
     }
-    let link = HostLink::attach(pid, &namespace)?;
+    let mut link = HostLink::attach(pid, id, &namespace)?;
     drop(namespace);
-    let mark = 0x554c_0000 | (id & 0xffff);
+    // DNS bypass traffic must never match the game's 0x55xxxxxx policy rule.
+    let mark = 0x544c_0000 | (id & 0xffff);
     let _engine_dns = dns::Proxy::start_engine_resolver(resolvers.clone(), mark)?;
     Event::LinkReady.report()?;
     // The worker may exit while Wine is starting or the activation frame
@@ -632,7 +673,7 @@ pub fn lease(
             || unsafe { libc::poll(&mut worker_exit, 1, 0) } != 0
             || Instant::now() >= deadline
         {
-            return close_inactive_link(&link, state);
+            return close_inactive_link(&mut link, state);
         }
         match frames.receive(
             libc::STDIN_FILENO,
@@ -640,9 +681,9 @@ pub fn lease(
         ) {
             Ok(Some(Request::Activate(targets))) if targets.valid() => break targets,
             Ok(None) => continue,
-            Ok(Some(Request::Stop)) => return close_inactive_link(&link, state),
+            Ok(Some(Request::Stop)) => return close_inactive_link(&mut link, state),
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                return close_inactive_link(&link, state);
+                return close_inactive_link(&mut link, state);
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
@@ -697,7 +738,7 @@ pub fn lease(
     result
 }
 
-fn close_inactive_link(link: &HostLink, state: Option<&Path>) -> io::Result<()> {
+fn close_inactive_link(link: &mut HostLink, state: Option<&Path>) -> io::Result<()> {
     link.remove()?;
     report_stopped(state)
 }
