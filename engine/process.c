@@ -1,12 +1,11 @@
-/* Offline local_proxy fixture. No caller-supplied destinations or credentials.
+/* local_proxy lifecycle and isolated fixtures.
  * Initialization and framing based on InklingYoshi584's research in PR #1. */
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <stdint.h>
 #include <stdio.h>
 #include "compat.h"
-
-typedef int (__cdecl *start_process)(const void *, void *);
+#include "process_config.h"
 
 static struct sockaddr_in loopback(unsigned short port) {
     struct sockaddr_in address = {0};
@@ -118,38 +117,16 @@ BOOL check_process(FARPROC address, stop_engine stop, enum process_fixture fixtu
     WSADATA data;
     if (WSAStartup(MAKEWORD(2, 2), &data)) return FALSE;
 
-    /* Verified 5267 x86 fixture. Keep the backing storage and empty tree
-       heads alive through stop. No Windows driver or live session. */
-    char info[] = "newbe:127.0.0.1.42000:x:fixture:fixture:1";
-    uint32_t config[0x600 / 4] = {
-        [0x010 / 4] = sizeof(info) - 1, [0x014 / 4] = sizeof(info) - 1,
-        [0x050 / 4] = 15, [0x1e4 / 4] = 2126, [0x1f4 / 4] = 2126,
-        [0x1e8 / 4] = 0x200000, [0x1ec / 4] = 0x400000,
-        [0x1f0 / 4] = 1, [0x268 / 4] = 7,
-        [0x2d8 / 4] = 42001, [0x328 / 4] = 42001,
-    };
-    config[0] = (uintptr_t)info;
-    char rules[] = "compat.exe,whitelist,0.0.0.0/0:25565";
+    struct process_config object = {0};
+    initialize(&object, 42001);
+    set_text(&object, 0, "newbe:127.0.0.1.42000:x:fixture:fixture:1");
+    set_text(&object, 0x3c, "");
     if (fixture != ECHO_ONLY) {
-        /* The synthetic process list and the per-process ACL are separate
-           MSVC strings. Use only the actual PID of this test program. */
-        const char *name = fixture == MATCHED ? "compat.exe" : "other.exe";
-        memcpy(&config[0x154 / 4], name, strlen(name));
-        config[0x164 / 4] = strlen(name);
-        config[0x168 / 4] = 15;
-        config[0x1cc / 4] = (uintptr_t)rules;
-        config[0x1dc / 4] = config[0x1e0 / 4] = sizeof(rules) - 1;
-    }
-    const unsigned offsets[] = {0x2b8, 0x2e8, 0x32c, 0x374};
-    uint32_t heads[ARRAYSIZE(offsets)][12] = {0};
-    for (unsigned i = 0; i < ARRAYSIZE(offsets); ++i) {
-        uint32_t head = (uintptr_t)heads[i];
-        heads[i][0] = heads[i][1] = heads[i][2] = head;
-        heads[i][3] = 0x101;
-        config[offsets[i] / 4] = head;
+        set_text(&object, 0x154, fixture == MATCHED ? "compat.exe" : "other.exe");
+        set_text(&object, 0x1cc, "compat.exe,whitelist,0.0.0.0/0:25565");
     }
     uint32_t error[6] = { [5] = 15 };
-    int port = start.typed(config, error);
+    int port = start.typed(object.words, error);
     BOOL valid = port > 0 && port < UINT16_MAX;
     BOOL tcp = valid && check_transport(port, SOCK_STREAM, fixture);
     BOOL udp = valid && check_transport(port, SOCK_DGRAM, fixture);

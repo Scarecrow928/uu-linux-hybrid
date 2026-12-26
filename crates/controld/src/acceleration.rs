@@ -474,6 +474,38 @@ impl Profile {
                 })
     }
 
+    #[cfg(test)]
+    pub(crate) fn process_rules(&self) -> io::Result<[String; 5]> {
+        let invalid = || io::Error::new(io::ErrorKind::Unsupported, "进程规则缺失或格式暂不支持");
+        let game = self
+            .fields
+            .get("game")
+            .and_then(Value::as_object)
+            .ok_or_else(invalid)?;
+        let field = |name: &str| match game.get(name) {
+            None | Some(Value::Null) => Ok(String::new()),
+            Some(Value::String(value))
+                if value.len() <= crate::control::MAX_ROUTE_RULE_BYTES
+                    && value.is_ascii()
+                    && !value.contains('\0') =>
+            {
+                Ok(value.clone())
+            }
+            _ => Err(invalid()),
+        };
+        let names = field("proc_name")?;
+        if names.trim().is_empty() || !field("overlap_proc_name")?.is_empty() {
+            return Err(invalid());
+        }
+        Ok([
+            names,
+            field("fuzzy_proc_name")?,
+            field("publisher")?,
+            field("fuzzy_publisher")?,
+            field("proc_name_whitelist")?,
+        ])
+    }
+
     pub(crate) fn route_node_login(
         &self,
         transport: crate::control::RouteTransportConfig,

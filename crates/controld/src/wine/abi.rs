@@ -1,8 +1,8 @@
 //! Read-only checks on the exact bytes staged for Wine. Metadata alone never
 //! authorizes calling a C++ entry point.
+use crate::acceleration::Engine;
 use object::{Architecture, Object, ObjectKind, read::pe::PeFile32};
 use serde::Serialize;
-use uu_linux_hybrid::acceleration::Engine;
 
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Compatibility {
@@ -54,7 +54,7 @@ fn check_pe(image: &[u8], exports: &[&str], imports: &[(&str, &str)]) -> Result<
     Ok(())
 }
 
-pub(crate) fn inspect(engine: Engine, image: &[u8]) -> Result<Compatibility, String> {
+pub fn inspect(engine: Engine, image: &[u8]) -> Result<Compatibility, String> {
     let exports: &[&str] = match engine {
         Engine::LocalProxy => &["start_local_proxy", "stop_local_proxy"],
         Engine::Tun2Proxy => &[
@@ -144,7 +144,7 @@ fn fingerprint(image: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wine::{COMPAT, TUN_ADAPTER};
+    use crate::wine::runtime::{COMPAT, TUN_ADAPTER};
 
     #[test]
     #[ignore = "requires a Windows component directory in UU_ENGINE_DIR"]

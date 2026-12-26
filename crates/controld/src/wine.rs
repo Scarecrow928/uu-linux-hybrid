@@ -1,6 +1,10 @@
-mod abi;
 pub(crate) mod capture;
 pub(crate) use abi::inspect;
+pub(crate) use runtime::configure_environment;
+use uu_linux_hybrid::wine::{
+    abi,
+    runtime::{self, COMPAT_LOCK, MODULES, TUN_ADAPTER},
+};
 
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
@@ -19,9 +23,6 @@ use uu_linux_hybrid::{
     control::{MAX_ROUTE_RULE_BYTES, RouteGrant},
 };
 
-const MODULES: &[&str] = &["uu_fp.dll", "uu_dp.dll", "msvcp140.dll", "vcruntime140.dll"];
-const COMPAT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/compat.exe"));
-const TUN_ADAPTER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/uu-linux-hybrid-wintun.dll"));
 const HTTPS_LOADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/https.exe"));
 pub(crate) const HTTPS_MODULES: &[&str] = &[
     "uu_neths_helper.exe",
@@ -153,7 +154,6 @@ impl Drop for RouteProcess {
 }
 
 const LIVE_ROUTE_DIR: &str = "route-live";
-const COMPAT_LOCK: &str = "compat.lock";
 
 const RUNTIMES: [&str; 4] = ["", LIVE_ROUTE_DIR, "route-fixture", "https"];
 
@@ -254,27 +254,8 @@ pub fn reap_abandoned_route() {
     let _ = stop_server(&directory.join("prefix"));
 }
 
-fn stop_server(prefix: &std::path::Path) -> io::Result<()> {
-    if !prefix.is_dir() {
-        return Ok(());
-    }
-    let server = &crate::config::get()?.wineserver;
-    let control = |operation| {
-        Command::new("timeout")
-            .arg("5s")
-            .arg(server)
-            .arg(operation)
-            .env("WINEPREFIX", prefix)
-            .env_remove("WINEARCH")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-    };
-    let _ = control("-k")?;
-    if !control("-w")?.success() {
-        return Err(io::Error::other("未能结束 Wine 服务"));
-    }
-    Ok(())
+fn stop_server(prefix: &Path) -> io::Result<()> {
+    runtime::stop_server(prefix, &crate::config::get()?.wineserver)
 }
 
 impl Client {
@@ -631,30 +612,9 @@ impl Client {
         directory: &Path,
         engine: Engine,
     ) -> Result<(File, PathBuf, abi::Compatibility), String> {
-        let lock = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(directory.join(COMPAT_LOCK))
-            .map_err(|error| format!("无法打开引擎运行锁（{error}）"))?;
-        lock.try_lock()
-            .map_err(|error| format!("无法锁定引擎运行目录（{error}）"))?;
-        let read = |module: &str| {
-            fs::read(self.source.join(module))
-                .map_err(|error| format!("读取 {module} 失败（{error}）"))
-        };
-        let image = read(engine.dll())?;
-        let compatibility = inspect(engine, &image)?;
-        let write = |module: &str, data: &[u8]| {
-            fs::write(directory.join(module), data)
-                .map_err(|error| format!("写入 {module} 失败（{error}）"))
-        };
-        for &module in MODULES {
-            write(module, &read(module)?)?;
-        }
-        write(engine.dll(), &image)?;
+        let (lock, compatibility) = runtime::stage_engine(&self.source, directory, engine)?;
         let loader = directory.join("compat.exe");
-        fs::write(&loader, COMPAT).map_err(|error| error.to_string())?;
+        fs::write(&loader, runtime::COMPAT).map_err(|error| error.to_string())?;
         Ok((lock, loader, compatibility))
     }
 
@@ -782,17 +742,6 @@ fn write_route_grant(output: &mut impl Write, grant: &RouteGrant) -> io::Result<
     output.write_all(&(xor_key.len() as u16).to_le_bytes())?;
     output.write_all(xor_key.as_bytes())?;
     Ok(())
-}
-
-// Let the installed Wine select the prefix architecture, including pure WoW64.
-pub(crate) fn configure_environment(command: &mut Command, prefix: &Path, server: &Path) {
-    command
-        .env_remove("WINEARCH")
-        .env("WINESERVER", server)
-        .env("WINEPREFIX", prefix)
-        .env("WINEDEBUG", "-all")
-        .env_remove("DISPLAY")
-        .env_remove("WAYLAND_DISPLAY");
 }
 
 fn configure_compat(command: &mut Command, directory: &Path, loader: &Path, engine: Engine) {

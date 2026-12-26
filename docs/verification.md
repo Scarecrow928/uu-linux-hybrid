@@ -157,7 +157,7 @@ cargo test --locked --offline --bin uu-linux-hybrid-controld tun::sni_tests::sni
 1. 用独立数据目录从官网下载，核对分发页构建号和安装目录。即使启用失败，也可将 `UU_ENGINE_DIR` 指向保留下来的完整副本。先只读检查两个 DLL，不启动 Wine。
 
    ```sh
-   UU_ENGINE_DIR=/绝对路径/5267 cargo test --locked --offline --bin uu-linux-hybrid-controld wine::abi::tests::check_sample_abi -- --ignored --exact --nocapture
+   UU_ENGINE_DIR=/绝对路径/5267 cargo test --locked --offline -p uu-linux-hybrid-controld --lib wine::abi::tests::check_sample_abi -- --ignored --exact --nocapture
    ```
 
 2. 指纹变化时该测试会失败并打印两份结果。与[兼容层基准](research.md#wine-兼容层基准)对照导入导出、调用约定和配置对象的成员偏移、访问宽度、构造与析构。路由核对四个内部函数及导入名称，进程核对启动入口和规则解析。只改已确认的布局和对应指纹。各引擎独立验证，未确认的引擎保持不可用。
@@ -166,13 +166,19 @@ cargo test --locked --offline --bin uu-linux-hybrid-controld tun::sni_tests::sni
 
 ### 进程引擎分流回归
 
-使用本机已安装的兼容 DLL、Wine 和独立的用户与网络命名空间。无需登录、hostd 或外网。
+以下测试无需登录、hostd 或外网。第一项只需用户及网络命名空间和 iproute2。后两项需要 Wine 和本地组件，将示例路径换成实际目录。
 
 ```sh
-cargo test --locked --offline --bin uu-linux-hybrid-controld wine::tests::process_rules_distinguish_direct_and_node_traffic -- --ignored --exact
+cargo test --locked --offline -p uu-linux-hybrid-controld --lib control::tests::refreshed_process_candidate_keeps_mode_and_new_rules -- --ignored --exact
+UU_ENGINE_DIR=/绝对路径/5267 cargo test --locked --offline --bin uu-linux-hybrid-controld wine::tests::process_rules_distinguish_direct_and_node_traffic -- --ignored --exact
+UU_ENGINE_DIR=/绝对路径/5267 cargo test --locked --offline -p uu-linux-hybrid-controld --lib control::tests::ingress::transparent_process_ingress -- --ignored --exact
 ```
 
-测试在隔离回环接口上添加 `192.0.2.2/32`，用真实 Wine PID 分别验证进程名匹配与不匹配。白名单只包含 25565，25566 为直连对照。TCP、UDP 均须在预期端收到数据，另一端保持安静。该测试只验证 DLL 分流。真实验收还需确认官方授权、原始规则、节点收发、游戏响应和退出清理，不能以回环成功或端口已监听代替。
+1. 模拟控制连接与节点，核对刷新后的节点类型、授权、ACL 和加载器参数。同 ID 的 `tproxy` 排在前面时，仍应选中原类型的主节点。主节点撤回后，保留的同 ID 辅助线路不能继续启动。
+2. DLL 分流回归使用测试程序自身的 Wine PID，对比进程名和端口命中、未命中。白名单只含 25565，25566 为直连对照。
+3. [透明入口测试](../crates/controld/src/control/tests/ingress.rs)另需 MinGW、nftables、setpriv 和内核 TPROXY 支持。测试把[独立加载器和流量程序](../engine/tests/)编译到临时目录，在同一 Wine 前缀验证 TCP 首发前的归属、UDP 连续收包、原生套接字拒绝、端口冲突、控制中断及退出回收。网络操作在新命名空间内完成，运行 Wine 前放弃能力。正式 `compat.exe` 对进程引擎仅提供离线自检。
+
+[断网结果](research.md#linux-透明入口与进程身份)只覆盖同一 Wine 前缀。真实验收还需确认宿主分流、官方授权、原始规则、节点收发、游戏响应和退出清理。
 
 ## 官方运行基准
 

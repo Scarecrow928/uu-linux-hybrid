@@ -286,10 +286,32 @@ pub struct RouteNodeSession {
     pub xor_key: String,
 }
 
+// A component can pass its DLL self-check without being a selectable transport.
+// Only isolated tests can construct a process-node session.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NodeKind {
+    Route,
+    #[cfg(test)]
+    Process,
+}
+
 pub(crate) fn routing_node(profile: &Profile, index: usize) -> io::Result<(Ipv4Addr, u16, u16)> {
-    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "响应缺少有效的路由节点授权");
+    node_endpoint(profile, index, NodeKind::Route)
+}
+
+fn node_endpoint(
+    profile: &Profile,
+    index: usize,
+    mode: NodeKind,
+) -> io::Result<(Ipv4Addr, u16, u16)> {
+    let expected = match mode {
+        #[cfg(test)]
+        NodeKind::Process => "proxy",
+        NodeKind::Route => "tun2proxy",
+    };
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "响应缺少对应模式的有效节点授权");
     let node = profile.nodes().get(index).ok_or_else(invalid)?;
-    if node.get("type").and_then(serde_json::Value::as_str) != Some("tun2proxy")
+    if node.get("type").and_then(serde_json::Value::as_str) != Some(expected)
         || profile.node_id(index).is_none()
     {
         return Err(invalid());
@@ -345,17 +367,43 @@ impl GameControl {
         prepare_node: impl FnOnce(&RouteGrant, &Profile) -> io::Result<T>,
         connect_node: impl FnOnce(&mut T) -> io::Result<()>,
     ) -> io::Result<Option<(RouteGrant, T)>> {
+        self.with_selected_node(
+            profile,
+            index,
+            NodeKind::Route,
+            |control, profile, index| {
+                let mut grant = control.route_grant(profile, index, &profile.game_id)?;
+                let pending = control.configure_node_login(
+                    &mut grant,
+                    profile,
+                    index,
+                    prepare_node,
+                    connect_node,
+                )?;
+                Ok((grant, pending))
+            },
+        )
+    }
+
+    fn with_selected_node<T>(
+        &mut self,
+        profile: &Profile,
+        index: usize,
+        mode: NodeKind,
+        authorize: impl FnOnce(&mut Self, &Profile, usize) -> io::Result<T>,
+    ) -> io::Result<Option<T>> {
+        node_endpoint(profile, index, mode)?;
         let refreshed;
         let (profile, index) = if self.latest_profile_id == Some(profile.profile_id) {
             (profile, index)
         } else {
-            routing_node(profile, index)?;
             let node_id = profile.node_id(index).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "游戏配置缺少所选节点的标识")
             })?;
             refreshed = self.profile(&profile.game_id, &profile.server_id)?;
             let mut matches = (0..refreshed.nodes().len()).filter(|&index| {
-                refreshed.node_id(index) == Some(node_id) && refreshed.has_route_node(index)
+                refreshed.node_id(index) == Some(node_id)
+                    && node_endpoint(&refreshed, index, mode).is_ok()
             });
             let Some(index) = matches.next() else {
                 return Ok(None);
@@ -366,10 +414,7 @@ impl GameControl {
             (&refreshed, index)
         };
 
-        let mut grant = self.route_grant(profile, index, &profile.game_id)?;
-        let pending =
-            self.configure_node_login(&mut grant, profile, index, prepare_node, connect_node)?;
-        Ok(Some((grant, pending)))
+        authorize(self, profile, index).map(Some)
     }
 
     fn configure_node_login<T>(
@@ -519,7 +564,17 @@ impl GameControl {
         index: usize,
         gid: &str,
     ) -> io::Result<RouteGrant> {
-        let (node, port, netask_port) = routing_node(profile, index)?;
+        self.node_grant(profile, index, gid, NodeKind::Route)
+    }
+
+    fn node_grant(
+        &self,
+        profile: &Profile,
+        index: usize,
+        gid: &str,
+        mode: NodeKind,
+    ) -> io::Result<RouteGrant> {
+        let (node, port, netask_port) = node_endpoint(profile, index, mode)?;
         let channel = self.node_channel.as_deref().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "账号恢复应答缺少节点登录标识")
         })?;
@@ -531,7 +586,11 @@ impl GameControl {
             username: format!("{channel}@{}", self.login_id),
             password: String::new(),
             game: gid.to_owned(),
-            sni: profile.route_sni(index)?,
+            sni: match mode {
+                NodeKind::Route => profile.route_sni(index)?,
+                #[cfg(test)]
+                NodeKind::Process => SniConfig::default(),
+            },
             resolve_hosts: profile.route_resolve_hosts(),
             disable_update_hosts: profile.route_disable_update_hosts(),
             acl_rules: String::new(),

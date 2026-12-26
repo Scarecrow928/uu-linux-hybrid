@@ -1,4 +1,12 @@
+mod bridge;
+mod grant;
+mod ingress;
+mod sockets;
+
 use super::*;
+use bridge::ProcessBridge;
+use grant::ProcessGrant;
+use sockets::{DatagramFlow, ProcessIngress};
 use std::io::{Cursor, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::time::Duration;
@@ -489,35 +497,88 @@ fn queries_two_games_on_one_restored_stream() {
 
 #[test]
 fn reconnect_authorizes_the_same_node_using_the_new_profile() {
-    assert_older_profile_is_refreshed(false);
+    assert_older_profile_is_refreshed(false, NodeKind::Route);
 }
 
 #[test]
 fn browsing_another_game_on_the_same_connection_refreshes_before_authorization() {
-    assert_older_profile_is_refreshed(true);
+    assert_older_profile_is_refreshed(true, NodeKind::Route);
 }
 
-fn assert_older_profile_is_refreshed(browse_another_game: bool) {
+#[test]
+#[ignore = "requires unprivileged user/network namespaces and iproute2"]
+fn refreshed_process_candidate_keeps_mode_and_new_rules() {
+    if let Some(parent) = std::env::var_os("UU_PROCESS_PARENT_NETNS") {
+        assert_ne!(
+            std::fs::read_link("/proc/self/ns/net").unwrap().as_os_str(),
+            parent
+        );
+        let (grant, mut peer) = assert_older_profile_is_refreshed(true, NodeKind::Process).unwrap();
+        drop(grant);
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        return;
+    }
+    let status = Command::new("unshare")
+        .args([
+            "--map-current-user",
+            "--net",
+            "--keep-caps",
+            "--",
+            "sh",
+            "-ec",
+            r#"ip link set lo up
+                  ip addr add 192.0.2.33/32 dev lo
+                  exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all "$@""#,
+            "test",
+        ])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "control::tests::refreshed_process_candidate_keeps_mode_and_new_rules",
+        ])
+        .env(
+            "UU_PROCESS_PARENT_NETNS",
+            std::fs::read_link("/proc/self/ns/net").unwrap(),
+        )
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+fn assert_older_profile_is_refreshed(
+    browse_another_game: bool,
+    mode: NodeKind,
+) -> Option<(ProcessGrant, TcpStream)> {
+    const GAME: &str = "000000000000000000000000";
+    let (kind, other) = match mode {
+        NodeKind::Process => ("proxy", "tun2proxy"),
+        NodeKind::Route => ("tun2proxy", "proxy"),
+    };
     let old = serde_json::json!({
         "result": 200,
         "acc_token": "old-grant",
-        "array": [{"type": "tun2proxy", "ip": "192.0.2.11", "port": 42000, "id": "selected"}],
+        "array": [{"type": kind, "ip": "192.0.2.11", "port": 42000, "id": "selected"}],
     });
     let current = serde_json::json!({
         "result": 200,
         "acc_token": "new-grant",
-        "game": {"name": "Game"},
+        "game": {"name": "Game", "proc_name":"game.exe"},
         "zone": {"zid": "zone", "name": "Zone"},
         "server": {"sid": "server", "name": "Server"},
         "array": [
-            {"type": "tun2proxy", "ip": "192.0.2.22", "port": 42000, "id": "other"},
-            {"type": "proxy", "ip": "192.0.2.11", "id": "selected"},
-            {"type": "tun2proxy", "ip": "192.0.2.33", "port": 42000, "id": "selected"},
+            {"type": "tproxy", "ip": "192.0.2.44", "port": 42000, "id": "selected"},
+            {"type": kind, "ip": "192.0.2.22", "port": 42000, "id": "other"},
+            {"type": other, "port": 42000, "ip": "192.0.2.11", "id": "selected"},
+            {"type": kind, "ip": "192.0.2.33", "port": 42000, "id": "selected"},
         ],
     });
     let withdrawn = serde_json::json!({
         "result": 200, "acc_token": "unused-grant",
-        "array": [{"type": "tun2proxy", "ip": "192.0.2.22", "port": 42000, "id": "other"}],
+        "array": [
+            {"type": "tproxy", "ip": "192.0.2.44", "port": 42000, "id": "selected"},
+            {"type": kind, "ip": "192.0.2.22", "port": 42000, "id": "other"}
+        ],
     });
     let key = [65_u8; 16];
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -533,7 +594,7 @@ fn assert_older_profile_is_refreshed(browse_another_game: bool) {
         let mut exchanges = Vec::new();
         if browse_another_game {
             exchanges.extend([
-                (0x10005, previous, "game"),
+                (0x10005, previous, GAME),
                 (
                     0x10005,
                     serde_json::json!({"result": 200, "acc_token": "other-game-grant"}),
@@ -542,14 +603,18 @@ fn assert_older_profile_is_refreshed(browse_another_game: bool) {
             ]);
         }
         exchanges.extend([
-            (0x10005, current, "game"),
+            (0x10005, current, GAME),
             (
                 0x10015,
                 serde_json::json!({"result": 200, "code": "new-password"}),
-                "game",
+                GAME,
             ),
-            (0x10014, serde_json::json!({"result": 200}), "game"),
-            (0x10005, withdrawn, "game"),
+            (
+                0x10014,
+                serde_json::json!({"result": 200, "list":"game.exe,whitelist,192.0.2.2/32:25565"}),
+                GAME,
+            ),
+            (0x10005, withdrawn, GAME),
         ]);
         for (context, (command, response, game)) in exchanges.into_iter().enumerate() {
             let frame = read_frame(&mut stream, 2048).unwrap();
@@ -598,19 +663,91 @@ fn assert_older_profile_is_refreshed(browse_another_game: bool) {
         }),
     };
     let old = if browse_another_game {
-        let first = control.profile("game", "server").unwrap();
+        let first = control.profile(GAME, "server").unwrap();
         control.profile("other-game", "server").unwrap();
         first
     } else {
-        Profile::from_reply(old.as_object().unwrap().clone(), "game", "server", 0).unwrap()
+        Profile::from_reply(old.as_object().unwrap().clone(), GAME, "server", 0).unwrap()
     };
-    let grant = control.authorize_route(&old, 0).unwrap().unwrap();
-    assert_eq!(grant.node, Ipv4Addr::new(192, 0, 2, 33));
-    assert_eq!(grant.username, "new-session-channel@10000000000");
-    assert_eq!(grant.password, "new-password");
-    assert!(control.authorize_route(&old, 0).unwrap().is_none());
+    let session = match mode {
+        NodeKind::Route => {
+            let grant = control.authorize_route(&old, 0).unwrap().unwrap();
+            assert_eq!(grant.node, Ipv4Addr::new(192, 0, 2, 33));
+            assert_eq!(grant.username, "new-session-channel@10000000000");
+            assert_eq!(grant.password, "new-password");
+            assert!(control.authorize_route(&old, 0).unwrap().is_none());
+            None
+        }
+        NodeKind::Process => {
+            let listener = TcpListener::bind("192.0.2.33:42000").unwrap();
+            let node = std::thread::spawn(move || {
+                let (mut peer, _) = listener.accept().unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                read_frame(&mut peer, 8192).unwrap();
+                let reply = route_node::make_node_frame(
+                    "192.0.2.33:42000",
+                    2,
+                    serde_json::json!({
+                        "result":0,"session_id":123,"udp_encrypt_on":1,
+                        "encrypt_method":"XOR","encrypt_key":"fixture"
+                    }),
+                )
+                .unwrap();
+                write_frame(&mut peer, &reply).unwrap();
+                peer
+            });
+            let grant = control.authorize_process(&old, 0).unwrap().unwrap();
+            let mut wire = Vec::new();
+            grant.write_config(&mut wire).unwrap();
+            let peer = node.join().unwrap();
+            let mut data = &wire[..];
+            let mut len = [0; 2];
+            data.read_exact(&mut len).unwrap();
+            assert_eq!(u16::from_le_bytes(len), 1081);
+            for expected in [
+                "newbe:192.0.2.33.42000:x:new-session-channel@10000000000:new-password:123",
+                "fixture",
+                GAME,
+                "game.exe",
+                "",
+                "",
+                "",
+                "",
+                "game.exe,whitelist,192.0.2.2/32:25565",
+            ] {
+                data.read_exact(&mut len).unwrap();
+                let (value, rest) = data.split_at(u16::from_le_bytes(len).into());
+                assert_eq!(value, expected.as_bytes());
+                data = rest;
+            }
+            assert!(data.is_empty());
+            assert!(control.authorize_process(&old, 0).unwrap().is_none());
+            Some((grant, peer))
+        }
+    };
     drop(control);
     server.join().unwrap();
+    session
+}
+
+#[test]
+fn process_and_auxiliary_nodes_do_not_make_a_route_available() {
+    let fields = serde_json::json!({
+        "result": 200,
+        "game": {"proc_name": "game.exe"},
+        "tun2proxy_sni_host2": "example.test",
+        "array": [
+            {"type": "proxy", "ip": "192.0.2.1", "id": "main", "port": 42000},
+            {"type": "tproxy", "ip": "192.0.2.2", "id": "aux", "port": 42000}
+        ]
+    });
+    let profile =
+        Profile::from_reply(fields.as_object().unwrap().clone(), "game", "server", 0).unwrap();
+    assert_eq!(profile.summary().node_modes, ["proxy", "tproxy"]);
+    assert!(profile.selectable_nodes(true).is_empty());
+    for index in 0..profile.nodes().len() {
+        assert!(routing_node(&profile, index).is_err());
+    }
 }
 
 #[test]
@@ -892,4 +1029,45 @@ fn simultaneous_control_connections_keep_their_own_builds() {
         }
     }
     server.join().unwrap();
+}
+
+#[test]
+fn process_rules_are_preserved_and_never_inferred_from_other_node_types() {
+    let profile = |game: serde_json::Value| {
+        let fields = serde_json::json!({
+            "result": 200, "game":game,
+            "array":(["proxy","socks5","tproxy","tun2proxy"].map(|kind|serde_json::json!({
+                "type":kind,"id":"selected","port":42000,"ip":"192.0.2.2"
+            })))
+        });
+        Profile::from_reply(fields.as_object().unwrap().clone(), "game", "server", 0).unwrap()
+    };
+    let valid = profile(serde_json::json!({
+        "proc_name":"game.exe;child.exe","fuzzy_proc_name":"child",
+        "publisher":"Publisher","fuzzy_publisher":"Pub", "proc_name_whitelist":"game.exe"
+    }));
+    assert_eq!(
+        valid.process_rules().unwrap(),
+        [
+            "game.exe;child.exe",
+            "child",
+            "Publisher",
+            "Pub",
+            "game.exe"
+        ]
+    );
+    assert!(node_endpoint(&valid, 0, NodeKind::Process).is_ok());
+    for index in 1..4 {
+        assert!(node_endpoint(&valid, index, NodeKind::Process).is_err());
+    }
+    for fields in [
+        serde_json::json!({}),
+        serde_json::json!({"proc_name":" "}),
+        serde_json::json!({"proc_name":"abc\0.exe"}),
+        serde_json::json!({"proc_name":"game.exe","overlap_proc_name":"shared.exe"}),
+        serde_json::json!({"proc_name":"game.exe","publisher":["unknown"]}),
+        serde_json::json!({"proc_name":"a".repeat(MAX_ROUTE_RULE_BYTES+1)}),
+    ] {
+        assert!(profile(fields).process_rules().is_err());
+    }
 }

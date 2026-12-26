@@ -10,7 +10,7 @@
 | --- | --- |
 | 账号 | 支持手机号验证码登录和会话恢复，暂不支持微信扫码 |
 | 路由模式 | Steam 商店与社区已验证访问。Arch 实测《杀戮尖塔 2》自动匹配和 Minecraft Java 版手动绑定均有[游戏出站记录](research.md) |
-| 本地代理引擎 | 5265 的 `proxy` 节点已在[独立实验中验证 TCP 和 UDP](research.md#进程节点联测)。`socks5` 未验收。网页只列路由节点，按进程定位游戏也使用路由引擎 |
+| 本地代理引擎 | 5267 通过同一 Wine 前缀下的断网测试。暂缓宿主接入，网页只列路由节点。按应用分流仍使用路由引擎 |
 | 安装 | 支持容器、手动构建、Debian 13 amd64 与 Arch x86_64 原生包。见[发布流程](release.md) |
 
 ## 设计边界
@@ -20,6 +20,8 @@ Rust 管理服务负责账号与会话恢复、游戏目录、区服与节点选
 根目录是 Cargo 虚拟工作区。`crates/controld` 构建 `uu-linux-hybrid-controld`，其构建脚本使用仓库根目录的 `web/` 和 `engine/`。`crates/hostd` 独立构建 `uu-linux-hybrid-hostd`。控制端依赖 hostd 的 Rust 库，复用对端身份检查、DNS 解析、网络常量和隔离测试夹具。生产环境通过 Unix 套接字请求宿主操作。
 
 独立 Wine 进程通过 [compat.exe](../engine/compat.c) 加载用户本机的官方网络 DLL，由官方实现承担核心加速协议。Linux 侧适配 DNS、TUN 和路由。网页和账号会话独立于引擎进程。需要宿主机网络权限的操作集中在辅助服务中。
+
+**进程节点的取舍。** Linux 可以按应用分组选流。只有 `proxy` 主节点的[部分区服](research.md#进程与端口规则)仍无法加速，因为独立 Wine 引擎无法可靠识别宿主连接的真实发起程序。保留现有隔离回归，不扩展 hostd 或网页选线。若找到[保留官方规则的传输接口](research.md#两个引擎是否共享可调用的传输库)，或能在保持网络隔离的条件下验证跨前缀归属，再按[接入条件](research.md#linux-透明入口与进程身份)评估。
 
 下表的 `src/` 相对于 `crates/controld/`，其余路径相对于仓库根目录。
 
@@ -32,6 +34,8 @@ Rust 管理服务负责账号与会话恢复、游戏目录、区服与节点选
 | `src/recent.rs`、`src/images.rs`、`src/cache.rs` | 最近加速、按需下载目录图片、统计和清理缓存 |
 | `src/metrics.rs`、`web/src/OverviewMonitor.vue` | 会话流量采样、内存历史与概览趋势图 |
 | `src/engine_run.rs`、`src/route.rs`、`src/wine.rs`、`engine/` | 引擎生命周期、跨进程参数和 Windows DLL 加载 |
+| [Wine 运行目录](../crates/controld/src/wine/runtime.rs)、[进程自检](../engine/process.c) | 准备已校验的组件，管理独立前缀。随包加载器保留进程 DLL 自检 |
+| [Rust 隔离测试](../crates/controld/src/control/tests/)、[Wine 测试程序](../engine/tests/) | 模拟进程节点授权、透明收发和退出回收。仅测试时编译，不作为产品入口 |
 | [`src/wine/abi.rs`](../crates/controld/src/wine/abi.rs) | 检查 PE 接口，分别核对两种引擎的归一化 ABI 指纹 |
 | `src/tun.rs`、`src/host_dns.rs`、`src/host_link.rs` | 隔离工作进程的流量交接、DNS 网关和辅助服务连接 |
 | `crates/hostd/src/{main,lib,protocol,dns}.rs`、`packaging/` | 宿主服务、会话消息、网络租约、DNS、回滚和 systemd 单元 |

@@ -84,7 +84,7 @@ fn compile(directory: &std::path::Path, name: &str) {
     println!("cargo:rerun-if-changed={source}");
     let mut compiler = Command::new("i686-w64-mingw32-gcc");
     if name == "compat" {
-        for file in ["compat.h", "route.c", "process.c"] {
+        for file in ["compat.h", "route.c", "process.c", "process_config.h"] {
             println!("cargo:rerun-if-changed=../../engine/{file}");
         }
         compiler.args(["../../engine/route.c", "../../engine/process.c"]);

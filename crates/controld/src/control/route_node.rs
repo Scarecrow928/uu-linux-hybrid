@@ -10,7 +10,7 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    NODE_SELECTION_INITIATOR, RouteGrant, RouteNodeSession,
+    NODE_SELECTION_INITIATOR, NodeKind, RouteGrant, RouteNodeSession,
     transport::{read_frame, write_frame},
 };
 
@@ -38,6 +38,8 @@ struct LoginReply {
     domain_hook: u32,
     #[serde(default)]
     udp_header_extend_size: u8,
+    #[cfg(test)]
+    udp_encrypt_on: Option<u8>,
     #[serde(default)]
     udp_over_tcp: u32,
     #[serde(default)]
@@ -177,7 +179,10 @@ pub struct PendingNodeConnection {
 
 impl PendingNodeConnection {
     pub fn connect(grant: &RouteGrant) -> io::Result<Self> {
-        let endpoint = SocketAddr::from((grant.node, grant.port));
+        Self::connect_endpoint(SocketAddr::from((grant.node, grant.port)))
+    }
+
+    pub(super) fn connect_endpoint(endpoint: SocketAddr) -> io::Result<Self> {
         let timeout = Duration::from_secs(5);
         let stream = TcpStream::connect_timeout(&endpoint, timeout)?;
         stream.set_read_timeout(Some(timeout))?;
@@ -190,6 +195,14 @@ impl PendingNodeConnection {
     }
 
     pub fn login(self, grant: &mut RouteGrant) -> io::Result<NodeControl> {
+        self.login_for(grant, NodeKind::Route)
+    }
+
+    pub(super) fn login_for(
+        self,
+        grant: &mut RouteGrant,
+        mode: NodeKind,
+    ) -> io::Result<NodeControl> {
         let Self {
             mut stream,
             endpoint,
@@ -229,11 +242,15 @@ impl PendingNodeConnection {
             "max_udp_connections": login.max_udp_connections,
             "need_udp_reconnect": 1,
             "support_acclink": 0,
-            "udp_header_extend_size": 5,
             "rand_data": rand_data,
             "support_quic_extend": 1,
             "initiator": NODE_SELECTION_INITIATOR,
         });
+        match mode {
+            NodeKind::Route => request["udp_header_extend_size"] = 5.into(),
+            #[cfg(test)]
+            NodeKind::Process => request["udp_encrypt_on"] = 1.into(),
+        }
         if login.new_udp {
             request["use_new_udp_proto"] = 1.into();
             request["support_kcp"] = 1.into();
@@ -243,7 +260,7 @@ impl PendingNodeConnection {
         // The 5256 connection callback waits before sending the initial login (0x870d91).
         std::thread::sleep(login_at.saturating_duration_since(Instant::now()));
         write_frame(&mut stream, &frame)?;
-        let session = read_node_session(&mut stream, &key, login.udp_over_tcp)?;
+        let session = read_node_session(&mut stream, &key, login.udp_over_tcp, mode)?;
         grant.node_session = Some(session);
         Ok(NodeControl {
             stream,
@@ -254,7 +271,11 @@ impl PendingNodeConnection {
     }
 }
 
-fn make_node_frame(key: &str, command: i32, value: serde_json::Value) -> io::Result<Vec<u8>> {
+pub(super) fn make_node_frame(
+    key: &str,
+    command: i32,
+    value: serde_json::Value,
+) -> io::Result<Vec<u8>> {
     // 5256's node sender (0x870150) uses the styled writer at 0xae5a40.
     let fields = value.as_object().ok_or_else(invalid_node_frame)?;
     let mut body = vec![b'{'];
@@ -365,6 +386,7 @@ fn read_node_session(
     stream: &mut impl io::Read,
     key: &str,
     udp_over_tcp: bool,
+    _kind: NodeKind,
 ) -> io::Result<RouteNodeSession> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "加速节点授权应答无效");
     let bytes = read_frame(stream, MAX_NODE_FRAME)?;
@@ -385,6 +407,21 @@ fn read_node_session(
     } else {
         String::new()
     };
+    #[cfg(test)]
+    if _kind == NodeKind::Process
+        && (reply.udp_encrypt_on != Some(1)
+            || reply.udp_header_extend_size != 0
+            || reply.use_new_udp_proto != 0
+            || reply.udp_over_tcp != 0
+            || reply.support_kcp != 0
+            || reply.support_pure_grp != 0
+            || xor_key.is_empty())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "进程节点返回了未适配的传输配置",
+        ));
+    }
     Ok(RouteNodeSession {
         id: reply.session_id.ok_or_else(invalid)?,
         domain_hook: reply.domain_hook != 0,
@@ -481,6 +518,51 @@ mod tests {
             ]
             .concat(),
         );
+    }
+
+    #[test]
+    fn process_login_requires_supported_session_and_keeps_route_negotiation_separate() {
+        for accepted in [true, false] {
+            let server = TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint = server.local_addr().unwrap();
+            let fixture = std::thread::spawn(move || {
+                let (mut peer, _) = server.accept().unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let wire = read_frame(&mut peer, 8192).unwrap();
+                let packet = ProxyPacket::decode(wire.as_slice()).unwrap();
+                let key = endpoint.to_string();
+                let body = crypt(&key, &packet.body.unwrap(), true).unwrap();
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(request["udp_encrypt_on"], 1);
+                assert!(request.get("udp_header_extend_size").is_none());
+                let reply = make_node_frame(
+                    &key,
+                    2,
+                    serde_json::json!({
+                        "result":0, "session_id":123, "udp_encrypt_on":u8::from(accepted),
+                        "encrypt_method":"XOR","encrypt_key":"fixture"
+                    }),
+                )
+                .unwrap();
+                write_frame(&mut peer, &reply).unwrap();
+            });
+            let mut grant: RouteGrant = serde_json::from_value(serde_json::json!({
+                "node": "127.0.0.1", "port": endpoint.port(), "netask_port": 42001,
+                "username": "fixture", "password": "fixture", "game":"fixture",
+                "sni":crate::acceleration::SniConfig::default(),
+                "node_login": {
+                    "game_name":"Game", "zone_id":"zone", "zone_name":"Zone",
+                    "server_id":"server", "server_name":"Server",
+                    "max_udp_connections":-1, "udp_over_tcp":false
+                },
+            }))
+            .unwrap();
+            let pending = PendingNodeConnection::connect(&grant).unwrap();
+            let result = pending.login_for(&mut grant, NodeKind::Process);
+            assert_eq!(result.is_ok(), accepted);
+            assert_eq!(grant.node_session.is_some(), accepted);
+            fixture.join().unwrap();
+        }
     }
 
     #[test]
