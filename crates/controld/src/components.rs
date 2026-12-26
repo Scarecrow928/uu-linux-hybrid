@@ -31,8 +31,8 @@ use crate::{
     wine,
 };
 
-pub(crate) const X86_FILES: &[&str] =
-    &["uu_fp.dll", "uu_dp.dll", "msvcp140.dll", "vcruntime140.dll"];
+pub(crate) use uu_linux_hybrid::wine::runtime::MODULES as X86_FILES;
+const OPTIONAL_FILES: [&str; 3] = ["cache.data", "tun2proxy.dll", "local_proxy.dll"];
 
 #[derive(Deserialize, Serialize)]
 struct Manifest {
@@ -106,16 +106,25 @@ impl Component {
             .env("UU_ENGINE_BUILD", self.build.to_string());
     }
 
-    fn load(directory: PathBuf, build: i32, lease: Arc<File>) -> Self {
+    fn load(directory: PathBuf, build: i32, lease: Arc<File>) -> io::Result<Self> {
+        // An explicit sample can be incomplete. Pin the files that actually
+        // supplied its catalog and engine checks even without a manifest.
+        let stamps = X86_FILES
+            .iter()
+            .copied()
+            .chain(OPTIONAL_FILES)
+            .filter(|name| directory.join(name).exists())
+            .map(|name| Stamp::read(&directory, name))
+            .collect::<io::Result<_>>()?;
         let catalog = catalog::load(&directory).ok();
-        Self {
+        Ok(Self {
             engines: None,
-            stamps: vec![],
+            stamps,
             build,
             directory,
             catalog,
             lease: Some(lease),
-        }
+        })
     }
 }
 
@@ -231,7 +240,7 @@ impl Components {
                 }
                 Err(error) => return Err(error),
             };
-            return Ok(Some(Component::load(path.clone(), build, lease)));
+            return Component::load(path.clone(), build, lease).map(Some);
         }
         self.active_version()?
             .map(|(build, path)| read_candidate(path, build))
@@ -365,6 +374,14 @@ impl Components {
         })
     }
 
+    // Keep the same path spelling as active_version and inventory even when
+    // a trusted parent (e.g. XDG_DATA_HOME) points to another disk.
+    fn versions_dir(&self) -> io::Result<PathBuf> {
+        let path = self.root.join("versions");
+        trusted_dir(&path)?;
+        Ok(path)
+    }
+
     fn active_version(&self) -> io::Result<Option<(i32, PathBuf)>> {
         match fs::read_to_string(self.root.join("active")) {
             Ok(value) => {
@@ -448,7 +465,7 @@ impl Components {
         extract: impl FnOnce(&Path) -> io::Result<()>,
         validate: impl FnOnce(&Path) -> io::Result<EngineChecks>,
     ) -> io::Result<UpdateResult> {
-        let versions = trusted_dir(&self.root.join("versions"))?;
+        let versions = self.versions_dir()?;
         reclaim(&versions, &["stage"])?;
         let active = self.verified_active();
         if let Some(current) = active.as_ref().filter(|current| current.build >= build) {
@@ -829,7 +846,10 @@ fn local_build(path: &Path, declared: Option<i32>) -> io::Result<i32> {
 }
 
 fn pin_directory(path: &Path) -> io::Result<Arc<File>> {
-    let lease = File::open(path)?;
+    let lease = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(path)?;
     lease.try_lock_shared().map_err(io::Error::other)?;
     // A collector could have removed the name before we obtained the lock.
     let opened = lease.metadata()?;
@@ -890,7 +910,7 @@ fn copy_components(source: &Path, target: &Path) -> io::Result<()> {
     for name in X86_FILES {
         fs::copy(source.join(name), target.join(name))?;
     }
-    for name in ["cache.data", "tun2proxy.dll", "local_proxy.dll"] {
+    for name in OPTIONAL_FILES {
         if source.join(name).is_file() {
             fs::copy(source.join(name), target.join(name))?;
         }
@@ -909,7 +929,7 @@ fn component_hashes(path: &Path) -> io::Result<BTreeMap<String, String>> {
     for &name in X86_FILES {
         hashes.insert(name.to_owned(), hash_file(&path.join(name))?);
     }
-    for name in ["cache.data", "tun2proxy.dll", "local_proxy.dll"] {
+    for name in OPTIONAL_FILES {
         if path.join(name).is_file() {
             hashes.insert(name.into(), hash_file(&path.join(name))?);
         }
@@ -957,7 +977,10 @@ fn sync_component(path: &Path) -> io::Result<()> {
 }
 
 fn hash_file(path: &Path) -> io::Result<String> {
-    let mut file = File::open(path)?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)?;
     if !file.metadata()?.is_file() {
         return Err(invalid("组件文件类型无效"));
     }
@@ -1423,6 +1446,21 @@ mod tests {
         });
         assert!(missing.unwrap_err().to_string().contains("游戏目录"));
         assert_eq!(store.require().unwrap().build, 5256);
+    }
+
+    #[tokio::test]
+    async fn replacing_an_unmanaged_dll_invalidates_the_probe() {
+        let root = test_scratch("manual-components");
+        let dll = root.0.join("tun2proxy.dll");
+        fs::write(&dll, b"sample").unwrap();
+        let mut store = new_store(&root.0);
+        store.override_dir = Some(root.0.clone());
+        store.override_build = Some(5267);
+        store.initialize(Journal::default());
+        store.wait_initialized().await;
+        assert!(store.require().unwrap().can_accelerate());
+        fs::write(dll, b"another sample").unwrap();
+        assert!(store.current().is_err());
     }
 
     #[test]

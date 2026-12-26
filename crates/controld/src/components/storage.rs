@@ -147,10 +147,9 @@ impl Directory {
                 let known = if sub {
                     wine::HTTPS_MODULES.contains(&name.as_str())
                 } else {
-                    matches!(
-                        name.as_str(),
-                        "manifest.json" | "cache.data" | "local_proxy.dll" | "tun2proxy.dll"
-                    ) || X86_FILES.contains(&name.as_str())
+                    name == "manifest.json"
+                        || OPTIONAL_FILES.contains(&name.as_str())
+                        || X86_FILES.contains(&name.as_str())
                 };
                 if !meta.is_file() || !known {
                     return Err(invalid("组件目录包含未知文件或非普通文件，已保留。"));
@@ -243,7 +242,7 @@ impl Components {
     }
 
     fn replace(&self, name: &str, value: &str) -> io::Result<()> {
-        let stage = Scratch::new(&trusted_dir(&self.root.join("versions"))?, "stage")?;
+        let stage = Scratch::new(&self.versions_dir()?, "stage")?;
         let temp = stage.0.join(name);
         write_file(&temp, value.as_bytes())?;
         fs::rename(temp, self.root.join(name))
@@ -281,7 +280,7 @@ impl Components {
             return Ok(());
         }
         let active = self.active_version()?.map(|(_, path)| path);
-        let items = copies(&trusted_dir(&self.root.join("versions"))?)?;
+        let items = copies(&self.versions_dir()?)?;
         let mut excess = items.len().saturating_sub(limit);
         // Protect the latest download even if it failed activation and the
         // user keeps just one copy. No compatibility history is persisted.
@@ -329,7 +328,7 @@ impl Components {
     }
 
     fn apply(&self, action: Action) -> io::Result<()> {
-        let versions = trusted_dir(&self.root.join("versions"))?;
+        let versions = self.versions_dir()?;
         match action {
             Action::Retain(n) => {
                 let previous = self.retention()?;
@@ -686,6 +685,23 @@ mod tests {
             let items = store.inventory().unwrap().items;
             assert!(!items[0].active);
         }
+    }
+
+    #[tokio::test]
+    async fn managed_copies_keep_the_configured_path_through_a_symlinked_parent() {
+        let root = test_scratch("linked-parent");
+        let alias = root.0.join("data");
+        std::os::unix::fs::symlink(&root.0, &alias).unwrap();
+        let mut store = new_store(&alias.join("components"));
+        store.initialize(Journal::default());
+        store.wait_initialized().await;
+        let older = install(&store, 5266);
+        let newer = install(&store, 5267);
+        manage(&store, Action::Activate(older.clone())).unwrap();
+        assert!(store.inventory().unwrap().items[1].active);
+        manage(&store, Action::Delete(Some(older))).unwrap();
+        assert!(store.require().unwrap().directory.ends_with(newer));
+        assert!(store.inventory().unwrap().items[0].active);
     }
 
     #[test]
