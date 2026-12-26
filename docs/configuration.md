@@ -18,7 +18,7 @@
 | `cache_dir` | `UU_CACHE_DIR` | `$XDG_CACHE_HOME/uu-linux-hybrid` |
 | `install_temp_dir` | `UU_INSTALL_TEMP_DIR` | 系统临时目录下的 `uu-linux-hybrid-<UID>` |
 | `wine`、`wineserver` | `UU_WINE`、`UU_WINESERVER` | PATH 中的命令。指定 Wine 路径时默认使用同目录的 wineserver |
-| `engine_dir`、`engine_build` | `UU_ENGINE_DIR`、`UU_ENGINE_BUILD` | 托管组件。手动目录优先从清单取得构建号 |
+| `engine_dir`、`engine_build` | `UU_ENGINE_DIR`、`UU_ENGINE_BUILD` | 默认使用托管组件。手动目录优先读清单，缺少清单时使用构建号目录名或显式配置，两者并存时须一致 |
 | `credential_path` | `UU_CREDENTIAL_PATH` | 状态目录下的 `account.cred`，文件后端默认用同目录的 `account.file.cred` |
 | `credential_backend` | `UU_CREDENTIAL_BACKEND` | `systemd`，也可用 `file` 或 `disabled` |
 | `credential_key_path` | `UU_CREDENTIAL_KEY_PATH` | `file` 后端需要独立密钥文件，由运行用户持有且仅该用户可访问。可用 `(umask 077; set -C; openssl rand 32 > /path/to/key)` 生成 |
@@ -48,6 +48,8 @@
 - **暂不兼容**　当前兼容层不支持该引擎。更新镜像或原生程序后，服务重启会自动复测选中的副本，无需重新下载。
 - **检测失败**　检查 Wine、网络命名空间和对应的错误提示，修复后点「重新检测」。路由检测需要 TUN，进程检测需要隔离网络允许 ICMP 数据报。
 - **文件异常**　使用「重新下载并修复」。普通更新会优先复用本地同构建的完整副本。
+
+程序只维护官网最新组件的兼容性。若升级程序后旧组件显示不兼容，点「下载 / 更新客户端」。已下载的同构建副本会重新检测。
 
 目前只有路由节点可用于加速。进程引擎检测通过表示本地 TCP 和 UDP 回环正常。进程引擎不可用时仍可使用路由节点。若新副本只能通过进程检测，自动更新会保留已有的可用路由副本。已启用的副本和最新下载可能暂时超过保留上限。
 

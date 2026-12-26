@@ -118,7 +118,7 @@ BOOL check_process(FARPROC address, stop_engine stop, enum process_fixture fixtu
     WSADATA data;
     if (WSAStartup(MAKEWORD(2, 2), &data)) return FALSE;
 
-    /* Verified 5264/5265 x86 fixture. Keep the backing storage and empty tree
+    /* Verified 5267 x86 fixture. Keep the backing storage and empty tree
        heads alive through stop. No Windows driver or live session. */
     char info[] = "newbe:127.0.0.1.42000:x:fixture:fixture:1";
     uint32_t config[0x600 / 4] = {

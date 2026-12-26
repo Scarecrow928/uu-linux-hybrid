@@ -1,6 +1,6 @@
 mod abi;
 pub(crate) mod capture;
-pub(crate) use abi::{inspect, route_build};
+pub(crate) use abi::inspect;
 
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
@@ -406,7 +406,7 @@ impl Client {
         if payloads.iter().any(|data| data.len() >= HTTPS_MAPPING_SIZE) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "HTTPS 引擎配置超出 5256 共享内存容量",
+                "HTTPS 引擎配置超出共享内存容量",
             ));
         }
 

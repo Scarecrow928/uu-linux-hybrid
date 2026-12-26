@@ -88,9 +88,9 @@ pub(crate) fn inspect(engine: Engine, image: &[u8]) -> Result<Compatibility, Str
 // Hash the entire file up to the trailing certificate, including section headers,
 // imports, relocations and all data except the audited build metadata below.
 // This is a layout identity check, not signature or file integrity verification.
-const ROUTE_ABI: &str = "84e4b1560eff7fa880db92a1834911509efc4d0d7fea32c9a06bcf0470395f99";
+const ROUTE_ABI: &str = "b805d95c771837c1acea2cebb6fc4f3cecb6c7ba284b714b53cbe6beae9e181d";
 
-const PROCESS_ABI: &str = "75a843f74bc0575769fe910866997d497672d17dca314d2d6cb7591e78cb67ea";
+const PROCESS_ABI: &str = "38d395ef32b0bd7378b5bcfa4e97ccd1e602b360d9f67f42f5dd0825ce124349";
 
 fn fingerprint(image: &[u8]) -> Option<String> {
     use object::{LittleEndian as LE, pe, pod};
@@ -141,19 +141,37 @@ fn fingerprint(image: &[u8]) -> Option<String> {
     )
 }
 
-pub(crate) fn route_build(hash: &str) -> Option<i32> {
-    // Only identifies known imports. A file hash never enables an engine.
-    match hash {
-        "9605c334181c198a9afb19c6a7ed140559a97404fdfbc5309d48d8e9d5690415" => Some(5256),
-        "e2135afc7017441b4481265d6f5c5fbcc935368bd488c8179349194ed31f6427" => Some(5263),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::wine::{COMPAT, TUN_ADAPTER};
+
+    #[test]
+    #[ignore = "requires a Windows component directory in UU_ENGINE_DIR"]
+    fn check_sample_abi() {
+        let root =
+            std::path::PathBuf::from(std::env::var_os("UU_ENGINE_DIR").expect("UU_ENGINE_DIR"));
+        let mut passed = true;
+        for engine in [Engine::Tun2Proxy, Engine::LocalProxy] {
+            let name = engine.dll();
+            let bytes = match std::fs::read(root.join(name)) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    println!("{name} {error}");
+                    passed = false;
+                    continue;
+                }
+            };
+            let digest = fingerprint(&bytes).unwrap_or_else(|| "invalid".into());
+            let result = inspect(engine, &bytes);
+            println!("{name} {digest} {result:?}");
+            passed &= result.is_ok();
+        }
+        assert!(
+            passed,
+            "check the interfaces and layouts before updating ABI fingerprints"
+        );
+    }
 
     #[test]
     fn rejects_damaged_headers_executables_and_wrong_machine() {

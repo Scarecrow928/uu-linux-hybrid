@@ -120,7 +120,7 @@ Docker 单独验证。先用 `UU_HOST_GID=1234 docker compose -f compose.docker.
 
 ## 本地官方组件
 
-用 `UU_ENGINE_DIR` 指定只读样本，另设独立的 `UU_CACHE_DIR` 和 `UU_STATE_DIR`。要验证托管安装，使用临时 `UU_COMPONENTS_DIR` 和 `target/debug/uu-linux-hybrid-controld --install-components /绝对路径/5263`。导入要求完整 DLL 和可读的 `cache.data`。
+用 `UU_ENGINE_DIR` 指定只读样本，另设独立的 `UU_CACHE_DIR` 和 `UU_STATE_DIR`。要验证托管安装，使用临时 `UU_COMPONENTS_DIR` 和 `target/debug/uu-linux-hybrid-controld --install-components /绝对路径/5267`。导入要求完整 DLL 和可读的 `cache.data`。
 
 | 参数 | 核对内容 |
 | --- | --- |
@@ -152,6 +152,18 @@ cargo test --locked --offline --bin uu-linux-hybrid-controld tun::sni_tests::sni
 
 真实首装需要联网。用空数据目录从网页启动一次下载，核对版本、安装、提取、验证和启用。重启后应能离线读取目录。
 
+### 新版适配
+
+1. 用独立数据目录从官网下载，核对分发页构建号和安装目录。即使启用失败，也可将 `UU_ENGINE_DIR` 指向保留下来的完整副本。先只读检查两个 DLL，不启动 Wine。
+
+   ```sh
+   UU_ENGINE_DIR=/绝对路径/5267 cargo test --locked --offline --bin uu-linux-hybrid-controld wine::abi::tests::check_sample_abi -- --ignored --exact --nocapture
+   ```
+
+2. 指纹变化时该测试会失败并打印两份结果。与[兼容层基准](research.md#wine-兼容层基准)对照导入导出、调用约定和配置对象的成员偏移、访问宽度、构造与析构。路由核对四个内部函数及导入名称，进程核对启动入口和规则解析。只改已确认的布局和对应指纹。各引擎独立验证，未确认的引擎保持不可用。
+3. 重新构建控制端，按上表检查冷态、启动、桥接和停止，再跑 SNI 与[进程分流测试](#进程引擎分流回归)。用旧副本做反例。更新失败应保留原选择，升级程序后网页可复用已下载副本。再用空目录验证首装和重启。
+4. 离线通过后，按下方[在线验收](#在线验收)在同一次授权里检查商店与社区。记录样本、首个差异、验证环境和未覆盖的路径。
+
 ### 进程引擎分流回归
 
 使用本机已安装的兼容 DLL、Wine 和独立的用户与网络命名空间。无需登录、hostd 或外网。
@@ -175,7 +187,7 @@ cargo test --locked --offline --bin uu-linux-hybrid-controld wine::tests::proces
 
 - 控制连接可按需选 `--check-login-connection`、`--check-login-hello`、`--check-login-heartbeat` 或 `--check-login-guest`，分别验证连接、握手、心跳或访客初始化。均无需发码。
 - `--check-steam-route` 在独立网络中验证路由。追加 `chromium` 可用无头浏览器，需版本匹配的 Chromium 和 ChromeDriver。
-- `--check-steam-host-ingress` 在嵌套网络中验收系统 DNS、预先启动的 Chromium 和停止回滚。其他游戏可用 `--check-game-host-ingress <游戏ID> <域名或路径> [更多目标...]`。
+- `--check-steam-host-ingress` 在嵌套网络中验收系统 DNS、预先启动的 Chromium 和停止回滚。同一次检查商店和社区可用 `--check-game-host-ingress 59531699e3a8b26643f1c001 store.steampowered.com steamcommunity.com`。其他游戏替换游戏 ID 和域名。
 - 真实桌面还要从网页启动，核对实际浏览器和 Steam。选择「Steam 商店」时分别检查 `store.steampowered.com` 和 `steamcommunity.com`。检查目标分流、证书有效的 HTTPS 响应、本次 TUN 回包和无关域名解析。仅有 HTTP 200 不足以证明流量进入引擎。停止后对比解析配置、路由、临时网卡和防火墙规则。
 
 ## 安装验收与交接

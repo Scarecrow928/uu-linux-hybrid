@@ -227,14 +227,7 @@ impl Components {
                     manifest.build
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    match self.override_build {
-                        Some(build) if build > 0 => {
-                            verify_source_build(path, build)?;
-                            build
-                        }
-                        Some(_) => return Err(invalid("组件构建号无效")),
-                        None => local_build(path)?,
-                    }
+                    local_build(path, self.override_build)?
                 }
                 Err(error) => return Err(error),
             };
@@ -536,10 +529,9 @@ impl Components {
                 check_manifest(source, manifest.build)?;
                 manifest.build
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => local_build(source)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => local_build(source, None)?,
             Err(error) => return Err(error),
         };
-        verify_source_build(source, build)?;
         self.with_update_lock(|| {
             // CLI imports do not run the web service's startup task.
             if self.active_version().ok().flatten().is_some() {
@@ -820,44 +812,20 @@ fn version_build(name: &str) -> Option<i32> {
         .filter(|build| *build > 0 && build.to_string() == name)
 }
 
-fn local_build(path: &Path) -> io::Result<i32> {
-    let known = if path.join("tun2proxy.dll").is_file() {
-        wine::route_build(&hash_file(&path.join("tun2proxy.dll"))?)
-    } else {
-        None
-    };
-    if let Some(build) = path
+// One DLL may ship in several releases. Only use explicit build metadata.
+fn local_build(path: &Path, declared: Option<i32>) -> io::Result<i32> {
+    let named = path
         .file_name()
         .and_then(|name| name.to_str())
-        .and_then(version_build)
-    {
-        if let Some(actual) = known
-            && build != actual
-        {
-            return Err(invalid("组件目录构建号与路由 DLL 不一致"));
-        }
-        return Ok(build);
+        .and_then(version_build);
+    match (declared, named) {
+        (Some(value), _) if value <= 0 => Err(invalid("组件构建号无效")),
+        (Some(value), Some(dir)) if value != dir => Err(invalid("配置构建号与组件目录不一致")),
+        (Some(value), _) | (None, Some(value)) => Ok(value),
+        (None, None) => Err(invalid(
+            "无法确定构建号，请使用以构建号命名的目录或带清单的组件",
+        )),
     }
-    known.ok_or_else(|| invalid("无法确定手动组件的构建号，请提供组件清单或 UU_ENGINE_BUILD"))
-}
-
-fn verify_source_build(path: &Path, build: i32) -> io::Result<()> {
-    let dll = path.join("tun2proxy.dll");
-    if dll.is_file() {
-        verify_claimed_build(build, &hash_file(&dll)?)?;
-    }
-    Ok(())
-}
-
-fn verify_claimed_build(build: i32, hash: &str) -> io::Result<()> {
-    if let Some(actual) = wine::route_build(hash)
-        && actual != build
-    {
-        return Err(invalid(&format!(
-            "路由 DLL 属于构建 {actual}，组件声明构建 {build}"
-        )));
-    }
-    Ok(())
 }
 
 fn pin_directory(path: &Path) -> io::Result<Arc<File>> {
@@ -1436,7 +1404,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_catalogless_candidates_and_conflicting_dll_builds() {
+    fn rejects_catalogless_candidates() {
         let test = test_scratch("uu-components-test");
         let store = new_store(&test.0);
         install_fixture(&store, 5256, true).unwrap();
@@ -1455,10 +1423,18 @@ mod tests {
         });
         assert!(missing.unwrap_err().to_string().contains("游戏目录"));
         assert_eq!(store.require().unwrap().build, 5256);
+    }
 
-        let known = "9605c334181c198a9afb19c6a7ed140559a97404fdfbc5309d48d8e9d5690415";
-        assert!(verify_claimed_build(5256, known).is_ok());
-        assert!(verify_claimed_build(5263, known).is_err());
+    #[test]
+    fn manual_build_requires_unambiguous_metadata() {
+        let numbered = Path::new("5267");
+        let sample = Path::new("sample");
+        assert_eq!(local_build(numbered, None).unwrap(), 5267);
+        assert_eq!(local_build(numbered, Some(5267)).unwrap(), 5267);
+        assert_eq!(local_build(sample, Some(5267)).unwrap(), 5267);
+        assert!(local_build(sample, None).is_err());
+        assert!(local_build(sample, Some(0)).is_err());
+        assert!(local_build(numbered, Some(5265)).is_err());
     }
 
     #[test]

@@ -16,15 +16,10 @@ typedef void *(__thiscall *append_wide)(void *, const wchar_t *, size_t);
 enum {
     ROUTE_SIZE = 0x4f0,
     ROUTE_TAG = 0x8630,
-    RVA_CONSTRUCT = 0xcaf20,
-    RVA_DESTROY = 0xcba20,
-    RVA_ASSIGN = 0x4f9d0,
-    RVA_APPEND = 0x1bd30,
-    IAT_INIT_ADDRESS = 0x2880b4,
-    IAT_DELETE_ADDRESS = 0x2880c4,
-    IAT_CREATE_ADDRESS = 0x2880d0,
-    IAT_LOG = 0x2880f0,
-    IAT_SEND_PACKET = 0x288800,
+    RVA_CONSTRUCT = 0xd25b0,
+    RVA_DESTROY = 0xd3110,
+    RVA_ASSIGN = 0x54710,
+    RVA_APPEND = 0x21e00,
 };
 
 /* Validate each field's alignment and extent at compile time. */
@@ -63,18 +58,18 @@ WORD(ROUTE_STATISTICS, 0x45c, 4, ROUTE_SIZE);
 #undef FIELD
 
 static const struct {
-    DWORD rva;
-    const char *name;
+    const char *import;
+    const char *replacement;
 } capture_imports[] = {
-    { 0x2887d4, "pcap_compile" },
-    { 0x2887d8, "pcap_freealldevs" },
-    { 0x2887e4, "pcap_setnonblock" },
-    { 0x2887e8, "pcap_getevent" },
-    { 0x2887ec, "pcap_findalldevs_ex" },
-    { 0x2887f0, "pcap_close" },
-    { 0x2887f8, "pcap_open" },
-    { 0x28880c, "pcap_next_ex" },
-    { 0x288810, "pcap_setfilter" },
+    { "uufp_c", "pcap_compile" },
+    { "uufp_fad", "pcap_freealldevs" },
+    { "uufp_snb", "pcap_setnonblock" },
+    { "uufp_getev", "pcap_getevent" },
+    { "uufp_fad_e", "pcap_findalldevs_ex" },
+    { "uufp_close", "pcap_close" },
+    { "uufp_open", "pcap_open" },
+    { "uufp_n_e", "pcap_next_ex" },
+    { "uufp_sf", "pcap_setfilter" },
 };
 
 static void __cdecl discard_fixture_statistics(const void *session, const void *sent,
@@ -84,11 +79,36 @@ static void __cdecl discard_fixture_statistics(const void *session, const void *
     (void)received;
 }
 
-static BOOL replace_import(HMODULE engine, HMODULE adapter, DWORD rva, const char *replacement) {
-    FARPROC *entry = (FARPROC *)((uintptr_t)engine + rva);
+/* Only inspect the loaded PE32 image already fingerprinted by Rust. The
+   loader resolved FirstThunk, so read names from OriginalFirstThunk. */
+static FARPROC *find_import(HMODULE engine, const char *library, const char *name) {
+    BYTE *base = (BYTE *)engine;
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    const IMAGE_DATA_DIRECTORY dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    const IMAGE_IMPORT_DESCRIPTOR *imports = (const IMAGE_IMPORT_DESCRIPTOR *)(base + dir.VirtualAddress);
+    for (DWORD i = 0; i < dir.Size / sizeof(*imports) && imports[i].Name; ++i) {
+        const IMAGE_IMPORT_DESCRIPTOR *dll = &imports[i];
+        if (_stricmp((const char *)(base + dll->Name), library)) continue;
+        if (!dll->OriginalFirstThunk || !dll->FirstThunk) return NULL;
+        const IMAGE_THUNK_DATA *names = (const IMAGE_THUNK_DATA *)(base + dll->OriginalFirstThunk);
+        for (size_t j = 0; names[j].u1.AddressOfData; ++j) {
+            if (IMAGE_SNAP_BY_ORDINAL(names[j].u1.Ordinal)) continue;
+            const IMAGE_IMPORT_BY_NAME *symbol =
+                (const IMAGE_IMPORT_BY_NAME *)(base + names[j].u1.AddressOfData);
+            if (!strcmp((const char *)symbol->Name, name))
+                return (FARPROC *)(base + dll->FirstThunk) + j;
+        }
+    }
+    return NULL;
+}
+
+static BOOL replace_import(HMODULE engine, const char *library, const char *name,
+    HMODULE adapter, const char *replacement) {
+    FARPROC *entry = find_import(engine, library, name);
     FARPROC proc = GetProcAddress(adapter, replacement);
     DWORD protection;
-    if (*entry == NULL || proc == NULL ||
+    if (entry == NULL || *entry == NULL || proc == NULL ||
         !VirtualProtect(entry, sizeof(*entry), PAGE_READWRITE, &protection))
         return FALSE;
     *entry = proc;
@@ -99,10 +119,13 @@ HMODULE prepare_bridge(HMODULE engine, const wchar_t *path, BOOL live) {
     HMODULE adapter = LoadLibraryExW(path, NULL,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (adapter == NULL) return NULL;
-    if (!replace_import(engine, adapter, IAT_INIT_ADDRESS, "UUInitializeUnicastIpAddressEntry") ||
-        !replace_import(engine, adapter, IAT_DELETE_ADDRESS, "UUDeleteUnicastIpAddressEntry") ||
-        !replace_import(engine, adapter, IAT_CREATE_ADDRESS, "UUCreateUnicastIpAddressEntry") ||
-        (live && !replace_import(engine, adapter, IAT_LOG, "UURouteLog"))) return NULL;
+    if (!replace_import(engine, "iphlpapi.dll", "InitializeUnicastIpAddressEntry",
+            adapter, "UUInitializeUnicastIpAddressEntry") ||
+        !replace_import(engine, "iphlpapi.dll", "DeleteUnicastIpAddressEntry",
+            adapter, "UUDeleteUnicastIpAddressEntry") ||
+        !replace_import(engine, "iphlpapi.dll", "CreateUnicastIpAddressEntry",
+            adapter, "UUCreateUnicastIpAddressEntry") ||
+        (live && !replace_import(engine, "kernel32.dll", "OutputDebugStringA", adapter, "UURouteLog"))) return NULL;
     return adapter;
 }
 
@@ -110,9 +133,10 @@ BOOL prepare_dns_capture(HMODULE engine, HMODULE adapter) {
     HMODULE capture = LoadLibraryExW(L"wpcap.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (capture == NULL) return FALSE;
     for (unsigned i = 0; i < ARRAYSIZE(capture_imports); ++i) {
-        if (!replace_import(engine, capture, capture_imports[i].rva, capture_imports[i].name)) return FALSE;
+        if (!replace_import(engine, "uu_fp.dll", capture_imports[i].import,
+                capture, capture_imports[i].replacement)) return FALSE;
     }
-    return replace_import(engine, adapter, IAT_SEND_PACKET, "UUSendCapturePacket");
+    return replace_import(engine, "uu_fp.dll", "uufp_sp", adapter, "UUSendCapturePacket");
 }
 
 static BOOL read_start_grant(uint32_t *config, assign_string assign) {
@@ -141,7 +165,7 @@ static BOOL read_start_grant(uint32_t *config, assign_string assign) {
     config[ROUTE_DOMAIN_HOOK / 4] = session_options[0];
     config[ROUTE_UDP_EXTENSION / 4] = session_options[1];
     ((BYTE *)config)[ROUTE_UDP_OVER_TCP] = session_options[2];
-    memcpy((BYTE *)config + ROUTE_SESSION_FLAGS, session_options + 3, 3); /* 5256 at 0x8916e7–0x891775. */
+    memcpy((BYTE *)config + ROUTE_SESSION_FLAGS, session_options + 3, 3);
     const unsigned offsets[] = { ROUTE_NODE, ROUTE_USERNAME, ROUTE_PASSWORD, ROUTE_GAME };
     char text[2049];
     for (unsigned i = 0; i < ARRAYSIZE(offsets); ++i) {
