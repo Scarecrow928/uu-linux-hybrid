@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import GameImage from './GameImage.vue'
+import RoutingStatus from './RoutingStatus.vue'
 import GroupRouting from './GroupRouting.vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { NButton, NModal, NPagination, NSelect } from 'naive-ui'
-import { ArrowLeft, ChevronRight, RefreshCw, Zap } from 'lucide-vue-next'
+import { ArrowLeft, CheckCircle2, ChevronRight, RefreshCw, Zap } from 'lucide-vue-next'
 import { api, flight, gameQuery, message, modes, number, platformLabel } from './api'
 import type { Activity, Game, Node, NodePage, Zone } from './api'
-import { account, activity, gameRouting, activityLabel, canStopAcceleration, canLogIn, canQueryNodes, canRestoreAccount, canStartAcceleration, pendingGame, refresh, stopAcceleration } from './state'
+import { account, activity, activityLabel, canStopAcceleration, canLogIn, canQueryNodes, canRestoreAccount, canStartAcceleration, pendingGame, refresh, stopAcceleration } from './state'
 
 const props = defineProps<{ id: string; back: string }>()
 const emit = defineEmits<{ login: [] }>()
@@ -29,22 +30,22 @@ const groupSession = computed(() => {
   const { state, source } = current.routing
   return state === 'waiting' || (state === 'bound' && source === 'manual') ? current : null
 })
+function isCurrent(node: Node) {
+  const current = activity.value
+  return activeHere.value && current?.ready && !current.stopping && !!node.id && node.id === current.node_id
+}
 const phase = computed(() => {
   if (starting.value) return { step: 1, label: '请求加速授权' }
-  if (!activeHere.value || !canStopAcceleration.value) return null
-  if (!activity.value?.ready) return { step: 2, label: '启动路由引擎与网络接入' }
-  return { step: 3, label: activity.value.host_connected ? '已加速' : '隔离会话已就绪' }
+  if (activeHere.value && canStopAcceleration.value && !activity.value?.ready) return { step: 2, label: '启动路由引擎与网络接入' }
+  return null
 })
 const canStart = computed(() => nodes.value?.can_auto_select && canStartAcceleration.value && !loading.value)
 const isAuthenticated = computed(() => account.value?.authenticated === true)
 let generation = 0
 let detailRequest = 0
-const catalogId = (() => {
-  try { return decodeURIComponent(props.id) } catch { return '' }
-})()
 onMounted(async () => {
-  if (!catalogId) { gameError.value = '没有找到这款游戏。'; return }
-  try { game.value = await api<Game>(`catalog/${encodeURIComponent(catalogId)}`) }
+  if (!props.id) { gameError.value = '没有找到这款游戏。'; return }
+  try { game.value = await api<Game>(`catalog/${encodeURIComponent(props.id)}`) }
   catch (e) { gameError.value = message(e) }
 })
 onUnmounted(() => { generation++; detailRequest++ })
@@ -83,18 +84,18 @@ async function reload(options: { selected?: string; manual?: boolean; page?: num
       if (current !== generation) return
       if (!page) {
         if (!zones.value.length || manual) {
-          const cached = await api<Zone[] | null>(flight(catalogId, 'zones'))
+          const cached = await api<Zone[] | null>(flight(props.id, 'zones'))
           if (current !== generation) return
-          const groups = cached === null || (manual && !cached.length) ? await api<Zone[]>(flight(catalogId, 'zones'), {}) : cached
+          const groups = cached === null || (manual && !cached.length) ? await api<Zone[]>(flight(props.id, 'zones'), {}) : cached
           if (current !== generation) return
           setZones(groups, selected)
         } else zone.value = selected
         if (!zone.value) { error.value = '网易当前没有返回可选区服。'; return }
-        await api(flight(catalogId, 'profile'), { sid: zone.value })
+        await api(flight(props.id, 'profile'), { sid: zone.value })
         if (current !== generation) return
       }
       const params = new URLSearchParams({ sid: zone.value, page: String(page ?? 1) })
-      const result = await api<NodePage>(flight(catalogId, `nodes?${params}`))
+      const result = await api<NodePage>(flight(props.id, `nodes?${params}`))
       if (current === generation) nodes.value = result
     })
   } catch (e) {
@@ -112,7 +113,7 @@ async function start(node?: Node) {
   feedback.value = ''
   error.value = ''
   try {
-    const response = await api<Activity>(flight(catalogId, 'start'), { sid: selected.sid, revision: selected.revision, node_index: node?.index })
+    const response = await api<Activity>(flight(props.id, 'start'), { sid: selected.sid, revision: selected.revision, node_index: node?.index })
     activity.value = response
     feedback.value = ''
   } catch (e) { feedback.value = message(e) }
@@ -132,7 +133,7 @@ async function openNode(node: Node) {
   const request = ++detailRequest
   try {
     const params = new URLSearchParams({ sid: selected.sid, revision: String(selected.revision) })
-    const fields = await api<unknown>(flight(catalogId, `nodes/${node.index}?${params}`))
+    const fields = await api<unknown>(flight(props.id, `nodes/${node.index}?${params}`))
     if (detailRequest !== request) return
     detailText.value = JSON.stringify(fields, null, 2)
     canCopy.value = true
@@ -174,9 +175,14 @@ function loadLabel(node: Node) {
           <div v-if="phase" class="acceleration-progress" role="status">
             <div class="progress-heading"><strong>{{ phase.step }}/3</strong> {{ phase.label }}</div>
             <div class="progress-segments" aria-hidden="true"><span v-for="step in 3" :key="step" :class="{ filled: step <= phase.step }"></span></div>
-            <small v-if="phase.step === 3 && activity?.node">{{ activity.node }}</small>
-            <small v-if="gameRouting">{{ gameRouting }}</small>
-            <small v-if="phase.step === 3 && !activity?.host_connected">宿主游戏和浏览器仍走原有网络。</small>
+          </div>
+          <div v-else-if="activeHere && activity?.ready && canStopAcceleration" class="session-detail" role="status">
+            <strong :class="{ connected: activity.host_connected }">
+              <CheckCircle2 v-if="activity.host_connected" :size="16" />{{ activity.host_connected ? '已加速' : '隔离会话已就绪' }}
+            </strong>
+            <span>{{ activity.node }}</span>
+            <RoutingStatus />
+            <small v-if="!activity.host_connected">宿主游戏和浏览器仍走原有网络。</small>
           </div>
           <p v-if="feedback || (activeHere && !canStopAcceleration)" class="action-status" role="status">{{ feedback || '正在停止并恢复网络…' }}</p>
         </template>
@@ -194,18 +200,28 @@ function loadLabel(node: Node) {
         <p v-else-if="nodes && !nodes.nodes.length" class="notice">{{ zones.length > 1 ? '当前区服暂无可用路由节点，可以试试其他区服。' : '这款游戏暂无可用路由节点。' }}</p>
         <div v-if="nodes?.nodes.length" class="node-list">
           <div class="node-row node-labels" aria-hidden="true"><span>节点</span><span>延迟</span><span>模式</span><span>负载</span><span></span></div>
-          <button v-for="node in nodes.nodes" :key="node.index" type="button" class="node-row" @click="copied = false; openNode(node)">
-            <span class="node-name"><strong>{{ node.name || `节点 ${node.index + 1}` }}</strong><small v-if="node.location && node.location !== node.name">{{ node.location }}</small></span>
+          <button v-for="node in nodes.nodes" :key="node.index" type="button" class="node-row" :aria-current="isCurrent(node) ? 'true' : undefined" @click="copied = false; openNode(node)">
+            <span class="node-name">
+              <strong>{{ node.name || `节点 ${node.index + 1}` }}</strong>
+              <small v-if="isCurrent(node)" class="current-node">{{ activity?.host_connected ? '加速中' : '隔离会话' }}</small>
+              <small v-if="node.location && node.location !== node.name">{{ node.location }}</small>
+            </span>
             <span class="node-delay">{{ node.rtt != null ? node.rtt + ' ms' : '未知' }}</span>
-            <span>{{ modes[node.mode || ''] || node.mode || '未知' }}</span><span>{{ loadLabel(node) }}</span><ChevronRight :size="16" />
+            <span class="node-mode">{{ modes[node.mode || ''] || node.mode || '未知' }}</span>
+            <span class="node-load">{{ loadLabel(node) }}</span>
+            <ChevronRight :size="16" />
           </button>
         </div>
         <div v-if="nodes && nodes.pages > 1" class="pagination"><NPagination :page="nodes.page" :page-count="nodes.pages" :page-slot="5" :disabled="loading" @update:page="page => reload({ page })" /></div>
       </section>
     </div>
-    <NModal :show="Boolean(detail)" preset="card" class="node-modal" :title="detail?.name || '节点详情'" @update:show="!$event && closeDetail()">
+    <NModal to=".shell" :show="Boolean(detail)" preset="card" class="node-modal" :title="detail?.name || '节点详情'" @update:show="!$event && closeDetail()">
       <pre class="node-json">{{ detailText }}</pre>
-      <div class="actions"><NButton :disabled="!canCopy" @click="copyFields">{{ copied ? '已复制' : '复制 JSON' }}</NButton><NButton v-if="detail" type="primary" :disabled="!canStart" @click="start(detail)">使用此节点</NButton></div>
+      <div class="actions">
+        <NButton :disabled="!canCopy" @click="copyFields">{{ copied ? '已复制' : '复制 JSON' }}</NButton>
+        <span v-if="detail && isCurrent(detail)" class="current-node">当前使用中</span>
+        <NButton v-else-if="detail" type="primary" :disabled="!canStart" @click="start(detail)">使用此节点</NButton>
+      </div>
     </NModal>
   </template>
 </template>

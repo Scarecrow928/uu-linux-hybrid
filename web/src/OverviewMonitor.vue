@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { bytes, useTraffic } from './traffic'
+import { bytes, packetCount, useTraffic } from './traffic'
+import type { Activity } from './api'
 
-const props = defineProps<{ id: number }>()
-const { snapshot, offline } = useTraffic(() => props.id, 1000)
+const props = defineProps<{ session: Activity }>()
+const { snapshot, offline, binding, gameCount, totals } = useTraffic(() => props.session, 1000)
 const packets = ref(false)
 const hover = ref<number>()
 function clock(ms: number) {
@@ -53,13 +54,18 @@ function rate(n?: number) {
       <path v-if="hover != null" :d="'M'+hover+' 0v100'" stroke="white" />
     </svg>
     <footer><span>−5 分钟</span><span>{{ hover != null ? current ? clock(current.ms) : '无采样' : offline ? '连接中断' : '现在' }}</span></footer>
-    <footer><span>累计下载 {{ snapshot?.history.length ? bytes(snapshot.totals.down) : '—' }}</span>
-      <span>累计上传 {{ snapshot?.history.length ? bytes(snapshot.totals.up) : '—' }}</span></footer>
+    <footer><span>累计下载 {{ totals && snapshot?.history.length ? bytes(totals.down) : '—' }}</span>
+      <span>累计上传 {{ totals && snapshot?.history.length ? bytes(totals.up) : '—' }}</span></footer>
   </section>
+  <dl class="packet-summary" aria-label="流量统计">
+    <div v-if="binding != null" class="game-count"><dt>游戏出站命中</dt><dd>{{ gameCount }}</dd></div>
+    <div><dt>TUN 发包</dt><dd>{{ totals ? packetCount(totals.tx) : '—' }}</dd></div>
+    <div><dt>TUN 回包</dt><dd>{{ totals ? packetCount(totals.rx) : '—' }}</dd></div>
+  </dl>
 </template>
 
 <style scoped>
-.monitor { width:52%; margin-left:auto; font-size:13px; font-variant-numeric:tabular-nums; }
+.monitor { min-width:0; font-size:13px; font-variant-numeric:tabular-nums; }
 header,footer,.rates { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:5px; }
 header div { background:#16183866; border-radius:8px; padding:3px; }
 button { border:none; border-radius:6px; padding:4px 10px; background:none; color:#deddfb; }
@@ -71,4 +77,12 @@ path { fill:none; vector-effect:non-scaling-stroke; }
 path:nth-child(2),path:nth-child(3) { stroke-width:2; }
 footer { color:#e3e5ff; }
 svg + footer { font-size:11px; color:#c7c7ef; margin-bottom:10px; }
+.packet-summary { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 14px 24px; margin: 0; padding-top: 20px; border-top: 1px solid #ffffff36; font-variant-numeric: tabular-nums; }
+.packet-summary div { flex: 1 1 auto; }
+dt { font-size: 13px; color: #d9e1ff; }
+dd { margin: 4px 0 0; font-weight: 600; font-size: 16px; overflow-wrap: anywhere; }
+@media(max-width: 535px) {
+  .packet-summary .game-count { flex-basis: 100%; }
+  dd { font-size: 14px; }
+}
 </style>

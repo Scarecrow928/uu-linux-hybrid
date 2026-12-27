@@ -249,7 +249,7 @@ fn fixture_exchange(child: &mut Child, exit: FixtureExit) -> io::Result<()> {
         ..Targets::default()
     })?;
     if steam {
-        if helper.routing.map(|r| r.state) != Some(State::Bound) {
+        if helper.routing.as_ref().map(|r| r.state) != Some(State::Bound) {
             return Err(io::Error::other("测试游戏分组未绑定"));
         }
         for peer in ["198.51.100.91:42001", "203.0.113.88:42002"] {
@@ -812,6 +812,7 @@ impl HostHelper {
                 Event::Traffic(sample) => {
                     if self
                         .routing
+                        .as_ref()
                         .is_some_and(|s| s.state == State::Bound && s.revision == sample.revision)
                     {
                         self.traffic = Some(sample);
@@ -952,10 +953,11 @@ mod endpoint_tests {
             state: State::Bound,
             source: Some(protocol::Source::Steam),
             groups: 1,
+            units: vec!["app-steam-app730-1.scope".into()],
             revision: 1,
         };
         protocol::send(&server, &Event::LinkReady).unwrap();
-        protocol::send(&server, &Event::Routing(routing)).unwrap();
+        protocol::send(&server, &Event::Routing(routing.clone())).unwrap();
         protocol::send(&server, &Event::HostReady).unwrap();
         let mut sample = Vec::new();
         protocol::send(
@@ -1001,9 +1003,13 @@ mod endpoint_tests {
             state: State::Bound,
             source: Some(protocol::Source::Steam),
             groups: 2,
+            units: vec![
+                "app-steam-app730-1.scope".into(),
+                "app-steam-app730-2.scope".into(),
+            ],
             revision: 2,
         };
-        protocol::send(&server, &Event::Routing(status)).unwrap();
+        protocol::send(&server, &Event::Routing(status.clone())).unwrap();
         let rejected = Event::Rejected {
             reason: "stale".into(),
         };

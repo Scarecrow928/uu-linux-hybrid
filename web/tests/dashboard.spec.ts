@@ -2,9 +2,9 @@ import { expect, test, type Page } from '@playwright/test'
 import type { AccountState, Activity, ComponentState, LocalComponent, Routing } from '../src/api'
 
 const game = { id: 'steam', name: 'Steam 商店', subtitle: 'Steam 社区与商店', platform: 'client', free: true }
-const session: Activity = { steam_id: null, routing: null, id: 5, gid: 'steam', game: game.name, node: '华东 · 上海', ready: true, host_connected: true, stopping: false, component_build: 5263 }
+const session: Activity = { steam_id: null, routing: null, id: 5, gid: 'steam', game: game.name, node: '华东 · 上海', node_id: 'east', web_only: false, ready: true, host_connected: true, stopping: false, component_build: 5263 }
 const waiting: Routing = { state: 'waiting', source: null, groups: 0, revision: 1 }
-const steamBound: Routing = { state: 'bound', source: 'steam', groups: 1, revision: 2 }
+const steamBound: Routing = { state: 'bound', source: 'steam', groups: 1, units: ['app-steam-app730-42.scope'], revision: 2 }
 const signedOut = { authenticated: false, persisted: false, restoring: false, can_retry_restore: false, account_label: null, membership: null, notice: null }
 const localVersion = (build: number, active: boolean): LocalComponent => ({
   id: `fixture-${build}`, build, active, valid: true,
@@ -156,7 +156,7 @@ async function fixture(page: Page, setup: Partial<Fixture> = {}, failedUpdates =
         zone = route.request().postDataJSON().sid
         return route.fulfill({ status: 204 })
       case 'games/steam/nodes': return route.fulfill({ json: {
-        nodes: state.emptyNodes ? [] : [{ index: 15, name: '华东 · 上海', location: '上海', mode: state.nodeMode ?? 'tun2proxy', rtt: 24, total: 100, online: 19 }],
+        nodes: state.emptyNodes ? [] : [{ index: 15, id: 'east', name: '华东 · 上海', location: '上海', mode: state.nodeMode ?? 'tun2proxy', rtt: 24, total: 100, online: 19 }],
         sid: zone, revision: 16, can_auto_select: !state.emptyNodes, total: state.emptyNodes ? 0 : 1, page: 1, pages: 1,
       } })
       case 'games/steam/nodes/15': return route.fulfill({ json: { type: 'tun2proxy', location: '上海' } })
@@ -191,7 +191,10 @@ test('空卷安装后可以浏览游戏并在详情完成登录', async ({ page 
   await page.getByRole('link', { name: /Steam 商店/ }).click()
   await page.getByRole('button', { name: '登录网易账号' }).click()
   await page.getByLabel('手机号').fill('10000000000')
-  await expect(page.getByRole('button', { name: '获取验证码' })).toBeDisabled()
+  await page.getByRole('button', { name: '获取验证码' }).click()
+  await expect(page.getByText('请先阅读并勾选服务协议。')).toBeVisible()
+  await expect(page.getByRole('checkbox', { name: /我已阅读并同意/ })).toBeFocused()
+  expect(backend.actions).not.toContain('account/sms/send')
   await page.getByRole('checkbox', { name: /我已阅读并同意/ }).check()
   await page.getByRole('button', { name: '获取验证码' }).click()
   await page.getByLabel('验证码', { exact: true }).fill('000000')
@@ -213,13 +216,15 @@ test('空卷安装后可以浏览游戏并在详情完成登录', async ({ page 
   backend.approveStart()
   await expect(page.getByText('启动路由引擎与网络接入', { exact: false })).toContainText('2/3')
   backend.state.active = { ...session, host_connected: false }
-  await expect(page.getByText('隔离会话已就绪', { exact: false })).toContainText('3/3')
+  await expect(page.getByText('隔离会话已就绪')).toBeVisible()
   await expect(page.getByText('宿主游戏和浏览器仍走原有网络。')).toBeVisible()
+  await expect(page.locator('.current-node')).toHaveText('隔离会话')
   backend.state.active = { ...session, steam_id: 730, routing: waiting }
   await expect(page.getByText('等待自动匹配游戏')).toBeVisible()
   backend.state.active = { ...session, steam_id: 730, routing: steamBound }
-  await expect(page.getByText('游戏分流已启用')).toBeVisible()
-  await expect(page.getByText('已加速', { exact: false })).toContainText('3/3')
+  await expect(page.getByText('app-steam-app730-42.scope')).toBeVisible()
+  await expect(page.getByText('已加速', { exact: true })).toBeVisible()
+  await expect(page.locator('.progress-segments')).toHaveCount(0)
   await expect(page.getByRole('button', { name: '停止加速' })).toBeEnabled()
   await page.getByRole('button', { name: '停止加速' }).click()
   await expect(page.getByRole('button', { name: '自动加速' })).toBeEnabled()
@@ -400,12 +405,23 @@ test('登录窗口说明扫码限制，只提供手机验证码', async ({ page 
   const backend = await fixture(page)
   await page.goto('/')
   await page.getByRole('button', { name: '登录', exact: true }).click()
+  const checkbox = page.locator('#uu-agreement')
+  expect(await checkbox.evaluate(el => el.getBoundingClientRect().top > document.querySelector('#login-code')!.getBoundingClientRect().bottom)).toBe(true)
+  await page.getByRole('dialog').screenshot({ path: 'test-results/login.png' })
+  await page.setViewportSize({ width: 320, height: 740 })
+  await page.getByRole('button', { name: '获取验证码' }).click()
+  await expect(page.getByText('请先阅读并勾选服务协议。')).toBeVisible()
+  expect(await page.getByRole('dialog').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true)
+  await page.getByRole('dialog').screenshot({ path: 'test-results/login-mobile.png' })
   await page.getByRole('button', { name: '微信扫码' }).click()
   await expect(page.getByText('暂不支持微信扫码登录。')).toBeVisible()
   await expect(page.getByLabel('手机号')).toHaveCount(0)
   await page.getByRole('button', { name: '手机验证码' }).click()
   await expect(page.getByRole('button', { name: '获取登录码' })).toHaveCount(0)
-  await expect(page.getByRole('button', { name: '获取验证码' })).toBeDisabled()
+  await page.getByRole('button', { name: '获取验证码' }).click()
+  await expect(page.getByText('请先阅读并勾选服务协议。')).toBeVisible()
+  await expect(page.getByRole('checkbox', { name: /我已阅读并同意/ })).toBeFocused()
+  expect(backend.actions).not.toContain('account/sms/send')
   expect(backend.actions).toEqual([])
 })
 
@@ -812,13 +828,13 @@ test('游戏流量诊断区分零值和过期数据，只复制本次会话的�
 })
 
 test('会话监控显示历史，切换包速率并在停止后释放', async ({ page }) => {
-  await fixture(page, { active: session, account: { ...signedOut, authenticated: true } })
+  await fixture(page, { active: { ...session, web_only: true }, account: { ...signedOut, authenticated: true } })
   const history = Array.from({ length: 300 }, (_, i) => ({
     ms: (i + 1) * 1000, up: 2000 + Math.sin(i / 8) * 900, down: 6000 + Math.sin(i / 12) * 2200, tx: 12, rx: 45,
   }))
   let id = session.id + 1
   await page.route('**/api/acceleration/metrics', route => route.fulfill({ json: {
-    id, elapsed_ms: 300000, totals: { down: 1048576, up: 524288 }, history,
+    id, elapsed_ms: 300000, totals: { down: 1048576, up: 524288, tx: 11302, rx: 25130 }, history,
   } }))
   await page.goto('/')
   const monitor = page.getByLabel('会话流量')
@@ -922,7 +938,7 @@ test('从游戏详情手动绑定应用并恢复自动匹配', async ({ page }) 
       rejectBinding = false
     }
   }
-  await expect(page.getByText('游戏分流已启用 · 手动绑定 · 2 个分组')).toBeVisible()
+  await expect(page.getByText('手动绑定 · 2 个分组')).toBeVisible()
   await page.getByText('管理手动绑定').click()
   await page.getByRole('button', { name: '恢复自动匹配' }).click()
   await expect(entry).toBeVisible()
@@ -939,4 +955,80 @@ test('从游戏详情手动绑定应用并恢复自动匹配', async ({ page }) 
   backend.state.active = { ...session, id: session.id + 1, routing: steamBound }
   await expect(entry).toHaveCount(0)
   await expect(bind).toHaveCount(0)
+})
+
+test('概览和详情共享分组名称，刷新后按节点 ID 标记当前线路', async ({ page }) => {
+  const units = ['app-minecraft\\x2dlauncher@546cf239b1c24b669408cea4150e451a.service', 'app-game@2.service']
+  const routing: Routing = { state: 'bound', source: 'manual', units, groups: 2, revision: 6 }
+  const active = { ...session, routing, game: 'Minecraft Java 版' }
+  const backend = await fixture(page, { account: { ...signedOut, authenticated: true }, active })
+  await page.route('**/api/catalog/steam', route => route.fulfill({ json: { ...game, name: active.game, subtitle: '' } }))
+  await page.route('**/api/games/steam/nodes/4', route => route.fulfill({ json: { type: 'tun2proxy', location: '上海' } }))
+  await page.route('**/api/acceleration/metrics', route => route.fulfill({ json: {
+    id: session.id, elapsed_ms: 24000, totals: { tx: 1234, rx: 5467, up: 2048, down: 4096 },
+    history: [{ ms: 24000, down: 40, up: 30, tx: 2, rx: 3 }],
+    game: { packets: 27, bytes: 1024, revision: 6, sampled_at_ms: Date.now() },
+  } }))
+  await page.goto('/')
+  const summary = page.getByLabel('流量统计')
+  await expect(summary).toContainText('27 包 · 1.0 KiB')
+  await expect(summary).toContainText('1,234 包')
+  await expect(summary).toContainText('5,467 包')
+  await expect(page.getByText('app-minecraft-launcher@….service')).toBeVisible()
+  await expect(page.getByText(units[1])).not.toBeVisible()
+  await page.getByLabel('查看分组名称').click()
+  await expect(page.getByText(units[0])).toBeVisible()
+  await expect(page.getByText(units[1])).toBeVisible()
+  await page.locator('.hero').screenshot({ path: 'test-results/bound.png' })
+  await page.setViewportSize({ width: 375, height: 840 })
+  await page.getByLabel('查看分组名称').click()
+  await page.locator('.hero').screenshot({ path: 'test-results/bound-mobile.png' })
+  backend.state.active = { ...active, routing: { ...routing, revision: 7 } }
+  await expect(summary).toContainText('暂无有效采样')
+  await expect(summary).not.toContainText('27 包')
+  await page.locator('.hero').getByRole('link', { name: active.game }).click()
+  await expect(page.getByText('app-minecraft-launcher@….service')).toBeVisible()
+  const selected = page.locator('.node-row[aria-current=true]')
+  await expect(selected).toContainText('加速中')
+  await page.route('**/api/games/steam/nodes?*', route => route.fulfill({ json: {
+    nodes: [{ index: 15, id: 'another', name: session.node, mode: 'tun2proxy', rtt: 24, online: 12, total: 100 },
+      { index: 4, id: 'east', name: '华东 · 上海电信', rtt: 30, mode: 'tun2proxy', online: 35, total: 100 }],
+    sid: 'auto', revision: 17, can_auto_select: true, total: 2, page: 1, pages: 1,
+  } }))
+  await page.getByRole('button', { name: '刷新节点' }).click()
+  await expect(selected).toHaveCount(1)
+  await expect(selected).toContainText('华东 · 上海电信')
+  for (const width of [1320, 910, 375, 320]) {
+    await page.setViewportSize({ width, height: 900 })
+    if (width === 375) await page.getByRole('button', { name: '切换深色主题' }).click()
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
+    expect(await page.locator('.node-list').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true)
+    await page.screenshot({ path: 'test-results/detail-' + width + '.png', fullPage: true, animations: 'disabled' })
+  }
+  await selected.click()
+  await expect(page.getByRole('dialog')).toContainText('当前使用中')
+  await expect(page.getByRole('button', { name: '使用此节点' })).toHaveCount(0)
+})
+
+test('网页加速不展示分组，等待、降级与停止时清除旧的命中信息', async ({ page }) => {
+  const backend = await fixture(page, { account: { ...signedOut, authenticated: true }, active: { ...session, web_only: true } })
+  await page.goto('/')
+  const hero = page.locator('.hero')
+  await expect(hero).toContainText('网页加速')
+  await expect(hero).not.toContainText('分组')
+  await expect(hero).not.toContainText('游戏出站命中')
+  await hero.getByRole('link', { name: session.game }).click()
+  await expect(page.getByText('网页加速')).toBeVisible()
+  await expect(page.locator('.progress-segments')).toHaveCount(0)
+  await expect(page.getByText('手动绑定应用')).toHaveCount(0)
+  backend.state.active = { ...session, routing: steamBound }
+  await expect(page.getByText('app-steam-app730-42.scope')).toBeVisible()
+  backend.state.active = { ...session, routing: waiting }
+  await expect(page.getByText('等待自动匹配游戏')).toBeVisible()
+  await expect(page.getByText('app-steam-app730-42.scope')).toHaveCount(0)
+  backend.state.active = { ...session, routing: { ...waiting, state: 'unsupported' } }
+  await expect(page.getByText('游戏分组不可用，仅按域名分流')).toBeVisible()
+  backend.state.active = { ...session, routing: steamBound, stopping: true }
+  await expect(page.getByText('正在停止并恢复网络…')).toBeVisible()
+  await expect(page.locator('.routing-status')).toHaveCount(0)
 })

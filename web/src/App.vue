@@ -1,14 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { darkTheme, NButton, NConfigProvider } from 'naive-ui'
-import { Activity as ActivityIcon, ArrowRight, Gamepad2, Gauge, Github, Layers3, Menu, Moon, Network, Settings2, Sun, Terminal, X } from 'lucide-vue-next'
-import { accelerationPhase, canStopAcceleration, servicePhase, hostStatus, account, activity, gameRouting, activityLabel, components, componentBusy, installed, refresh, service, sessionBusy, stateError, stopAcceleration } from './state'
+import { Activity as ActivityIcon, ArrowRight, ChevronRight, Gamepad2, Gauge, Github, Layers3, Menu, Moon, Network, Settings2, Sun, Terminal, X } from 'lucide-vue-next'
+import { accelerationPhase, canStopAcceleration, servicePhase, hostStatus, account, activity, activityLabel, components, componentBusy, installed, refresh, service, sessionBusy, stateError, stopAcceleration } from './state'
 import { message } from './api'
 import { repo } from './links'
 import AccountMenu from './AccountMenu.vue'
 import CatalogPage from './CatalogPage.vue'
 import ComponentsPanel from './ComponentsPanel.vue'
 import GamePage from './GamePage.vue'
+import RoutingStatus from './RoutingStatus.vue'
 import OverviewMonitor from './OverviewMonitor.vue'
 import RecentGames from './RecentGames.vue'
 import SettingsPage from './SettingsPage.vue'
@@ -23,7 +24,11 @@ const navigation = [
 ] as const
 const route = ref(location.hash.slice(1) || 'overview')
 const page = computed(() => route.value.split(/[/?]/)[0])
-const gameId = computed(() => page.value === 'game' ? route.value.split('/')[1]?.split('?')[0] || '' : '')
+const gameId = computed(() => {
+  if (page.value !== 'game') return ''
+  try { return decodeURIComponent(route.value.split('/')[1]?.split('?')[0] || '') }
+  catch { return '' }
+})
 const catalogHash = ref('#games')
 const menu = ref(false)
 const accountMenu = ref<InstanceType<typeof AccountMenu>>()
@@ -61,10 +66,10 @@ const showSessionNotice = computed(() => activity.value && !overview.value &&
   !(page.value === 'game' && installed.value && activity.value.gid === gameId.value))
 const themeOverrides = {
   common: {
-    primaryColor: '#4d48e5',
-    primaryColorHover: '#635bf4',
-    primaryColorPressed: '#3b37b9',
-    primaryColorSuppl: '#635bf4',
+    primaryColor: '#245bd3',
+    primaryColorHover: '#3870ed',
+    primaryColorPressed: '#1945ad',
+    primaryColorSuppl: '#3870ed',
     borderRadius: '8px',
     fontFamily: 'Inter, "Noto Sans SC", "Microsoft YaHei", sans-serif',
   },
@@ -168,17 +173,20 @@ onUnmounted(() => {
           <SettingsPage v-else-if="page === 'settings'" :revision="revision" :appearance="appearance" @theme="chooseTheme" />
 
           <template v-else>
-            <div class="page-heading"><h1>加速概览</h1><p>管理当前会话，或从游戏库开始加速。</p></div>
+            <div class="page-heading"><h1>加速概览</h1></div>
             <section class="hero" aria-label="当前加速">
               <div class="hero-content">
                 <span class="hero-state"><span class="state-dot" :class="{ live: activity?.ready && !activity?.stopping }"></span>{{ accelerationPhase === 'starting' ? (activity ? '2/3 启动路由引擎' : '1/3 请求加速授权') : activityLabel }}</span>
-                <h2>{{ activity?.game || (accelerationPhase === 'starting' ? '准备加速' : '暂无加速会话') }}</h2>
+                <h2 v-if="activity && installed">
+                  <a :href="'#game/' + encodeURIComponent(activity.gid)">{{ activity.game }} <ChevronRight :size="24" aria-hidden="true" /></a>
+                </h2>
+                <h2 v-else>{{ activity?.game || (accelerationPhase === 'starting' ? '准备加速' : '暂无加速会话') }}</h2>
                 <p>{{ activity ? activity.node + ' · 路由模式' : (accelerationPhase === 'starting' ? '正在建立加速连接。' : '从游戏库选择游戏，由客户端匹配合适的路由节点。') }}</p>
-                <small v-if="gameRouting">{{ gameRouting }}</small>
-                <NButton v-if="activity" color="#4e4786" :disabled="!canStopAcceleration" @click="stop">停止加速</NButton>
+                <RoutingStatus />
+                <NButton v-if="activity" color="#ffced9" ghost :disabled="!canStopAcceleration" @click="stop">停止加速</NButton>
                 <NButton v-else tag="a" :href="catalogHash" type="primary">浏览游戏 <ArrowRight :size="17" /></NButton>
               </div>
-              <OverviewMonitor v-if="activity?.ready" :key="activity.id" :id="activity.id" />
+              <OverviewMonitor v-if="activity?.ready && !activity.stopping" :key="activity.id" :session="activity" />
               <div v-else class="hero-graphic" aria-hidden="true">
                 <i></i><i></i><i></i><span><ActivityIcon :size="65" :stroke-width="1.2" /></span>
               </div>

@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { bytes, useTraffic } from './traffic'
+import { bytes, packetCount, useTraffic } from './traffic'
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { NButton, NInput } from 'naive-ui'
 import { ChevronDown } from 'lucide-vue-next'
-import { api, message, number } from './api'
+import { api, message } from './api'
 import { account, activity, gameRouting, componentBusy, components, hostStatus, installed, service, sessionBusy } from './state'
 import { duration, formatRecord, labels, time, type Check, type OperationRecord } from './diagnostics'
 import EngineCompatibility from './EngineCompatibility.vue'
@@ -40,26 +40,14 @@ const checks = computed(() => groups.map(([key, name]): Check => {
   return row
 }))
 const current = computed(() => activity.value?.ready && !activity.value.stopping ? activity.value : null)
-const binding = computed(() => {
-  const session = current.value
-  return session?.host_connected && session.routing?.state === 'bound' ? session.routing.revision : undefined
-})
-const { snapshot, offline } = useTraffic(() => current.value?.id, 3000, () => binding.value)
-const gameSample = computed(() => {
-  const game = snapshot.value?.game
-  return !offline.value && game && game.revision === binding.value ? game : null
-})
+const { binding, gameSample, gameCount, totals, offline } = useTraffic(() => current.value, 3000)
 const traffic = computed(() => {
-  const data = offline.value ? undefined : snapshot.value
-  const game = gameSample.value
-  const totals = data?.totals
+  const t = totals.value
   const rows: { label: string; value: string }[] = []
-  const count = (packets: number, size: number) => number.format(packets) + ' 包 · ' + bytes(size)
-  if (binding.value != null) {
-    rows.push({ label: '游戏出站命中', value: game ? count(game.packets, game.bytes) : '暂无有效采样' })
-  }
-  rows.push({ label: 'TUN 上传', value: totals ? count(totals.tx, totals.up) : '—' },
-    { label: 'TUN 下载', value: totals ? count(totals.rx, totals.down) : '—' })
+  const count = (packets: number, size: number) => packetCount(packets) + ' · ' + bytes(size)
+  if (binding.value != null) rows.push({ label: '游戏出站命中', value: gameCount.value })
+  rows.push({ label: 'TUN 上传', value: t ? count(t.tx, t.up) : '—' },
+    { label: 'TUN 下载', value: t ? count(t.rx, t.down) : '—' })
   return rows
 })
 const routing = computed(() => {

@@ -429,7 +429,7 @@ async fn start_game(
     let start = run
         .try_start()
         .ok_or_else(|| (StatusCode::CONFLICT, "已有加速任务正在启动。".into()))?;
-    let (game, node, node_index) = {
+    let (game, node, node_id, node_index) = {
         let state = lock_game(&shared)?;
         let game = require_game(&state, &gid)?.to_owned();
         let cached = state
@@ -450,13 +450,17 @@ async fn start_game(
             .name
             .clone()
             .unwrap_or_else(|| format!("节点 {}", node_index + 1));
-        (game, node, node_index)
+        let node_id = candidate
+            .id
+            .clone()
+            .ok_or_else(|| (StatusCode::CONFLICT, "节点缺少标识，请刷新节点。".into()))?;
+        (game, node, node_id, node_index)
     };
     let previous = run.activity();
     if let Some(active) = &previous
         && active.gid == gid
         && active.revision == input.revision
-        && active.node_index == node_index
+        && active.node_id == node_id
         && !active.stopping
     {
         return Ok((StatusCode::OK, Json(active.clone())));
@@ -567,7 +571,7 @@ async fn start_game(
             gid,
             game,
             node,
-            node_index,
+            node_id,
             input.revision,
             session.component_build(),
         )

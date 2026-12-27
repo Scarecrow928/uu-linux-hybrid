@@ -882,7 +882,14 @@ mod tests {
         let start = run.try_start().unwrap();
         assert_eq!(delete().await.unwrap_err().0, StatusCode::CONFLICT);
         let guard = run
-            .begin("game".into(), "name".into(), "node".into(), 0, 1, 5263)
+            .begin(
+                "game".into(),
+                "name".into(),
+                "node".into(),
+                "n".into(),
+                1,
+                5263,
+            )
             .unwrap();
         drop(start);
         assert!(delete().await.is_err());

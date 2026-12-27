@@ -66,6 +66,7 @@ pub struct Profile {
 #[derive(Clone, Serialize)]
 pub struct Candidate {
     pub index: usize,
+    pub id: Option<String>,
     pub name: Option<String>,
     location: Option<String>,
     pub mode: Option<String>,
@@ -85,6 +86,7 @@ impl Candidate {
         let number = |field| node.get(field).and_then(Value::as_u64);
         Self {
             index,
+            id: label("id"),
             name: label("name"),
             location: label("location"),
             mode: label("type"),
@@ -840,6 +842,7 @@ mod tests {
         let routes = profile.selectable_nodes(true);
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0].index, 1);
+        assert_eq!(routes[0].id.as_deref(), Some("a"));
         let nodes = profile.ranked_candidates();
         assert_eq!(
             nodes.iter().map(|node| node.index).collect::<Vec<_>>(),

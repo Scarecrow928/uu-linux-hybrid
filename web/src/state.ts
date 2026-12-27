@@ -168,9 +168,10 @@ export const gameRouting = computed(() => {
   const a = activity.value
   if (!a?.ready || !a.host_connected || a.stopping) return ''
   const routing = a.routing
-  if (!routing) return '按域名分流'
+  if (!routing) return a.web_only ? '网页加速' : '按域名分流'
   if (routing.state === 'waiting') return '等待自动匹配游戏'
   if (routing.state === 'unsupported') return '游戏分组不可用，仅按域名分流'
   const sources = { steam: 'Steam 自动匹配', process: '进程自动匹配', manual: '手动绑定' }
-  return ['游戏分流已启用', routing.source && sources[routing.source], `${routing.groups} 个分组`].filter(Boolean).join(' · ')
+  const source = routing.source ? sources[routing.source] : '游戏分流已启用'
+  return `${source} · ${routing.groups} 个分组`
 })

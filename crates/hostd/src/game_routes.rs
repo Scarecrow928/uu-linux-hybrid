@@ -126,7 +126,7 @@ impl GameRoutes {
     }
 
     pub(super) fn refresh(&mut self) -> io::Result<()> {
-        if let (Some(sampler), Some(status)) = (&mut self.sampler, self.status) {
+        if let (Some(sampler), Some(status)) = (&mut self.sampler, self.status.as_ref()) {
             sampler.tick(&self.firewall, status.revision);
         }
         if Instant::now() < self.next {
@@ -161,6 +161,7 @@ impl GameRoutes {
         if self.groups != groups
             || self
                 .status
+                .as_ref()
                 .is_none_or(|s| s.state != state || s.source != source)
         {
             self.groups = groups;
@@ -168,14 +169,21 @@ impl GameRoutes {
                 state,
                 source,
                 groups: self.groups.len(),
-                revision: self.status.map_or(1, |s| s.revision + 1),
+                units: self
+                    .groups
+                    .keys()
+                    .filter_map(|path| path.file_name()?.to_str())
+                    .take(protocol::MAX_RESULTS)
+                    .map(str::to_owned)
+                    .collect(),
+                revision: self.status.as_ref().map_or(1, |s| s.revision + 1),
             };
             self.discovery.invalidate();
             if state == State::Unsupported {
                 self.discovery.auto()
             }
+            Event::Routing(status.clone()).report()?;
             self.status = Some(status);
-            Event::Routing(status).report()?;
         }
         Ok(())
     }
@@ -190,7 +198,10 @@ impl GameRoutes {
             self.next = Instant::now();
             self.refresh()?;
         }
-        let waiting = self.status.is_some_and(|s| s.state == State::Waiting);
+        let waiting = self
+            .status
+            .as_ref()
+            .is_some_and(|s| s.state == State::Waiting);
         let binding = match command {
             Request::Inspect { query } if waiting => {
                 return Ok(match self.discovery.inspect(&query) {
@@ -210,6 +221,7 @@ impl GameRoutes {
             Request::Auto
                 if self
                     .status
+                    .as_ref()
                     .is_some_and(|s| s.source == Some(Source::Manual)) =>
             {
                 self.discovery.auto();
@@ -222,6 +234,7 @@ impl GameRoutes {
         if binding
             && !self
                 .status
+                .as_ref()
                 .is_some_and(|s| s.source == Some(Source::Manual))
         {
             return Ok(reject("无法绑定该分组，请检查进程状态。"));

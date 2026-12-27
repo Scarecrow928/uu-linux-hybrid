@@ -148,6 +148,11 @@ def event(helper, kind, **fields):
 def routing(helper, state, groups, source=None):
     fields = {"source": source} if source else {}
     message = event(helper, "routing", state=state, groups=groups, **fields)
+    units = message.get("units", [])
+    if len(units) != groups or any("/" in name or not name.endswith((".scope", ".service")) for name in units):
+        raise RuntimeError("分组名称与生效规则不符")
+    if source == "steam" and not all(name.startswith("app-steam-app") for name in units):
+        raise RuntimeError("Steam 分组不属于当前游戏")
     if type(message["revision"]) is not int:
         raise RuntimeError("分流版本缺失")
     return message["revision"]

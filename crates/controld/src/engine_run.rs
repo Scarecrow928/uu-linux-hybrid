@@ -60,12 +60,13 @@ pub struct Activity {
     pub gid: String,
     game: String,
     pub node: String,
-    pub node_index: usize,
+    pub node_id: String,
     pub component_build: i32,
     #[serde(skip)]
     pub revision: u64,
     pub ready: bool,
     pub host_connected: bool,
+    web_only: bool,
     steam_id: Option<u32>,
     routing: Option<Routing>,
     pub stopping: bool,
@@ -118,7 +119,7 @@ impl EngineRun {
         gid: String,
         game: String,
         node: String,
-        node_index: usize,
+        node_id: String,
         revision: u64,
         component_build: i32,
     ) -> Option<Guard> {
@@ -136,11 +137,12 @@ impl EngineRun {
             gid,
             game,
             node,
-            node_index,
+            node_id,
             revision,
             component_build,
             ready: false,
             host_connected: false,
+            web_only: false,
             steam_id: None,
             routing: None,
             stopping: false,
@@ -200,7 +202,7 @@ impl EngineRun {
             .active
             .as_ref()
             .filter(|s| s.id == id && s.ready && s.host_connected && !s.stopping)
-            .and_then(|s| s.routing)
+            .and_then(|s| s.routing.as_ref())
             .ok_or("当前会话无法选择应用分组。")?;
         match request {
             Request::Inspect { .. } | Request::Bind { .. } if status.state == State::Waiting => {}
@@ -264,7 +266,9 @@ impl Guard {
                 Ok(())
             } else {
                 session.finish_route(grant, None).and_then(|()| {
-                    self.run_session(&mut session, &op, started)
+                    let web_only = !session.targets.enabled()
+                        && (!grant.sni.hosts.is_empty() || !grant.resolve_hosts.is_empty());
+                    self.run_session(&mut session, &op, started, web_only)
                         .map_err(Into::into)
                 })
             };
@@ -319,14 +323,16 @@ impl Guard {
         session: &mut Namespace,
         op: &Operation,
         started: Instant,
+        web_only: bool,
     ) -> io::Result<()> {
         let ready = session.wait_ready(self.cancel_flag());
         if self.cancel_flag().load(Ordering::Acquire) {
             return Ok(());
         }
         ready?;
+        self.publish_routing(session, op);
         let host_connected = session.host_connected();
-        let Some(gid) = self.mark_ready(host_connected, session.targets.app) else {
+        let Some(gid) = self.mark_ready(host_connected, session.targets.app, web_only) else {
             return Ok(());
         };
         if let Err(e) = crate::recent::record(&gid) {
@@ -393,10 +399,10 @@ impl Guard {
                 metrics.game = session.game_traffic();
             }
             slot.active.as_mut().is_some_and(|active| {
-                if active.routing == session.routing() {
+                if active.routing.as_ref() == session.routing() {
                     return false;
                 }
-                active.routing = session.routing();
+                active.routing = session.routing().cloned();
                 true
             })
         };
@@ -410,7 +416,12 @@ impl Guard {
         }
     }
 
-    fn mark_ready(&self, host_connected: bool, steam_id: Option<u32>) -> Option<String> {
+    fn mark_ready(
+        &self,
+        host_connected: bool,
+        steam_id: Option<u32>,
+        web_only: bool,
+    ) -> Option<String> {
         let mut slot = self.run.slot.lock().unwrap();
         let active = slot.active.as_mut()?;
         if active.stopping || active.ready || self.cancel.load(Ordering::Acquire) {
@@ -419,6 +430,7 @@ impl Guard {
         active.ready = true;
         active.host_connected = host_connected;
         active.steam_id = steam_id;
+        active.web_only = host_connected && web_only;
         let gid = active.gid.clone();
         slot.metrics = Some(crate::metrics::Metrics::new());
         Some(gid)
@@ -443,15 +455,35 @@ impl Drop for Guard {
 mod tests {
     use super::*;
 
+    fn fixture(run: &EngineRun, game: &str, revision: u64) -> Option<Guard> {
+        run.begin(
+            game.into(),
+            game.into(),
+            "Node".into(),
+            "east".into(),
+            revision,
+            5267,
+        )
+    }
+
+    #[test]
+    fn only_host_sessions_can_report_web_acceleration() {
+        let run = EngineRun::default();
+        for connected in [false, true] {
+            let guard = fixture(&run, "web", 1).unwrap();
+            guard.mark_ready(connected, None, true).unwrap();
+            let state = serde_json::to_value(run.activity().unwrap()).unwrap();
+            assert_eq!(state["web_only"], connected);
+            assert_eq!(state["node_id"], "east");
+            assert!(state["routing"].is_null());
+        }
+    }
+
     #[test]
     fn a_stale_tab_cannot_stop_the_first_session_of_a_new_controller() {
-        let start = |run: &EngineRun| {
-            run.begin("game".into(), "Game".into(), "node".into(), 0, 1, 5267)
-                .unwrap()
-        };
-        let previous_id = start(&EngineRun::default()).id();
+        let previous_id = fixture(&EngineRun::default(), "game", 1).unwrap().id();
         let restarted = EngineRun::default();
-        let current = start(&restarted);
+        let current = fixture(&restarted, "game", 1).unwrap();
         assert!(matches!(restarted.stop(previous_id), Stop::Stale));
         assert!(!current.cancel_flag().load(Ordering::Acquire));
         assert!(current.id() < 1 << 53);
@@ -460,20 +492,19 @@ mod tests {
     #[test]
     fn group_requests_follow_the_live_host_session() {
         let run = EngineRun::default();
-        let guard = run
-            .begin("a".into(), "A".into(), "node".into(), 0, 1, 5264)
-            .unwrap();
+        let guard = fixture(&run, "a", 1).unwrap();
         let id = guard.id();
         let inspect = || Request::Inspect {
             query: "sample".into(),
         };
         assert!(run.group_command(id, inspect()).is_err());
-        guard.mark_ready(true, None);
+        guard.mark_ready(true, None, false);
         assert!(run.group_command(id, inspect()).is_err());
         run.slot.lock().unwrap().active.as_mut().unwrap().routing = Some(Routing {
             state: State::Waiting,
             source: None,
             groups: 0,
+            units: vec![],
             revision: 1,
         });
         assert!(run.group_command(id + 1, inspect()).is_err());
@@ -491,10 +522,8 @@ mod tests {
     #[test]
     fn metrics_endpoint_drains_samples_while_session_thread_is_busy() {
         let run = EngineRun::default();
-        let guard = run
-            .begin("a".into(), "A".into(), "node".into(), 0, 1, 5264)
-            .unwrap();
-        guard.mark_ready(true, None);
+        let guard = fixture(&run, "a", 1).unwrap();
+        guard.mark_ready(true, None, false);
         let (rx, tx) = std::os::unix::net::UnixDatagram::pair().unwrap();
         rx.set_nonblocking(true).unwrap();
         run.slot.lock().unwrap().receiver = Some(rx);
@@ -517,17 +546,12 @@ mod tests {
     #[test]
     fn shutdown_cancels_active_session_and_rejects_late_commit() {
         let run = EngineRun::default();
-        let active = run
-            .begin("first".into(), "First".into(), "Node".into(), 0, 1, 5263)
-            .unwrap();
+        let active = fixture(&run, "first", 1).unwrap();
         let pending = run.try_start().unwrap();
         run.shutdown();
         assert!(active.cancel_flag().load(Ordering::Acquire));
         drop(active);
-        assert!(
-            run.begin("late".into(), "Late".into(), "Node".into(), 0, 2, 5263)
-                .is_none()
-        );
+        assert!(fixture(&run, "late", 2).is_none());
         drop(pending);
         assert!(run.try_start().is_none());
     }
@@ -535,41 +559,30 @@ mod tests {
     #[test]
     fn only_first_successful_transition_returns_a_recent_game() {
         let run = EngineRun::default();
-        let guard = run
-            .begin("a".into(), "First".into(), "Node".into(), 0, 1, 5264)
-            .unwrap();
+        let guard = fixture(&run, "a", 1).unwrap();
         assert!(run.metrics().is_none());
-        assert_eq!(guard.mark_ready(true, None).as_deref(), Some("a"));
-        assert!(guard.mark_ready(true, None).is_none());
+        assert_eq!(guard.mark_ready(true, None, false).as_deref(), Some("a"));
+        assert!(guard.mark_ready(true, None, false).is_none());
         assert!(run.metrics().is_some());
         drop(guard);
         assert!(run.metrics().is_none());
-        let cancelled = run
-            .begin("b".into(), "Next".into(), "Node".into(), 0, 1, 5264)
-            .unwrap();
+        let cancelled = fixture(&run, "b", 1).unwrap();
         run.stop(cancelled.id());
-        assert!(cancelled.mark_ready(false, None).is_none());
+        assert!(cancelled.mark_ready(false, None, false).is_none());
     }
 
     #[test]
     fn stale_stop_cannot_cancel_the_next_task() {
         let run = EngineRun::default();
-        let first = run
-            .begin("first".into(), "First".into(), "Node".into(), 0, 1, 5263)
-            .unwrap();
+        let first = fixture(&run, "first", 1).unwrap();
         let first_id = run.activity().unwrap().id;
-        assert!(
-            run.begin("other".into(), "Other".into(), "Node".into(), 0, 1, 5263)
-                .is_none()
-        );
+        assert!(fixture(&run, "other", 1).is_none());
         assert!(matches!(run.stop(first_id), Stop::Requested));
         assert!(first.cancel_flag().load(Ordering::Acquire));
         drop(first);
         assert!(run.activity().is_none());
 
-        let next = run
-            .begin("next".into(), "Next".into(), "Node".into(), 0, 2, 5263)
-            .unwrap();
+        let next = fixture(&run, "next", 2).unwrap();
         assert!(matches!(run.stop(first_id), Stop::Stale));
         assert!(!next.cancel_flag().load(Ordering::Acquire));
     }

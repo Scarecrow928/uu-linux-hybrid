@@ -71,6 +71,7 @@ export type Routing = {
   state: 'waiting' | 'bound' | 'unsupported'
   source: 'steam' | 'process' | 'manual' | null
   groups: number
+  units?: string[]
   revision: number
 }
 export type Activity = {
@@ -78,6 +79,8 @@ export type Activity = {
   gid: string
   game: string
   node: string
+  node_id: string
+  web_only: boolean
   ready: boolean
   stopping: boolean
   host_connected: boolean
@@ -103,6 +106,7 @@ export type Page<T> = { page: number; pages: number; total: number } & T
 export type GamePage = Page<{ games: Game[] }>
 export type Zone = { name: string; servers: { sid: string; name: string }[] }
 export type Node = {
+  id: string
   index: number
   name?: string
   location?: string

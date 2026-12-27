@@ -115,11 +115,14 @@ pub enum Source {
     Manual,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Routing {
     pub state: State,
     pub source: Option<Source>,
     pub groups: usize,
+    /// Leaf unit names only. Bound the preview independently of the number of rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub units: Vec<String>,
     pub revision: u64,
 }
 

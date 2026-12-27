@@ -707,6 +707,7 @@ pub fn lease(
                     state: State::Unsupported,
                     source: None,
                     groups: 0,
+                    units: Vec::new(),
                     revision: 1,
                 })
                 .report()?;

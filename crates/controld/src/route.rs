@@ -272,8 +272,8 @@ impl Namespace {
     pub fn game_traffic(&self) -> Option<crate::metrics::GameTraffic> {
         self.host.as_ref()?.traffic
     }
-    pub fn routing(&self) -> Option<uu_linux_hybrid_hostd::protocol::Routing> {
-        self.host.as_ref()?.routing
+    pub fn routing(&self) -> Option<&uu_linux_hybrid_hostd::protocol::Routing> {
+        self.host.as_ref()?.routing.as_ref()
     }
     pub fn request(&mut self, request: Request) -> io::Result<Event> {
         self.host
