@@ -164,6 +164,11 @@ export async function stopAcceleration() {
   }
 }
 
+// Keep instance IDs out of compact labels. The expanded view shows the original.
+export function unitPreview(unit: string) {
+  return unit.replaceAll('\\x2d', '-').replace(/@[0-9a-f]{12,}\./i, '@….')
+}
+
 export const gameRouting = computed(() => {
   const a = activity.value
   if (!a?.ready || !a.host_connected || a.stopping) return ''

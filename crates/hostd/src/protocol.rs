@@ -17,6 +17,11 @@ pub struct Targets {
     pub app: Option<u32>,
     #[serde(default)]
     pub names: Vec<String>,
+    // Only a separately confirmed, unambiguous launcher can activate a route.
+    #[serde(default)]
+    pub hints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher: Option<String>,
     #[serde(default)]
     pub manual: bool,
 }
@@ -30,7 +35,40 @@ impl Targets {
         self.app != Some(0)
             && self.names.len() <= MAX_NAMES
             && self.names.iter().all(|s| exact_name(s))
+            && (self.hints.is_empty() || self.manual)
+            && self.hints.len() <= MAX_NAMES
+            && self.hints.iter().all(|s| valid_hint(s))
+            && self.launcher.as_ref().is_none_or(|name| {
+                self.app.is_none() && self.hints.contains(name) && launcher_alias(name)
+            })
     }
+
+    pub fn add_hints<'a>(&mut self, terms: impl Iterator<Item = &'a str>) {
+        if !self.manual {
+            return;
+        }
+        for term in terms.map(str::trim) {
+            if self.hints.len() >= MAX_NAMES {
+                break;
+            }
+            if valid_hint(term) && !self.hints.iter().any(|s| s.eq_ignore_ascii_case(term)) {
+                self.hints.push(term.to_owned());
+            }
+        }
+    }
+}
+
+pub fn launcher_alias(s: &str) -> bool {
+    s.to_ascii_lowercase()
+        .strip_suffix(" launcher")
+        .is_some_and(|brand| valid_hint(brand) && exact_name(brand))
+}
+
+pub(crate) fn valid_hint(s: &str) -> bool {
+    s.len() <= 128
+        && s.bytes().any(|b| b.is_ascii_alphabetic())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" ._-".contains(&b))
 }
 
 /// Only literal application images can serve as automatic hints.
@@ -88,6 +126,7 @@ pub enum Request {
         pid: u32,
     },
     Activate(Targets),
+    Suggest,
     Inspect {
         query: String,
     },
@@ -236,6 +275,58 @@ impl Frames {
 mod tests {
     use super::*;
     use std::os::{fd::AsRawFd, unix::net::UnixStream};
+    #[test]
+    fn launcher_needs_an_explicit_non_steam_hint() {
+        let mut targets = Targets {
+            manual: true,
+            launcher: Some("Minecraft Launcher".into()),
+            ..Targets::default()
+        };
+        assert!(!targets.valid());
+        targets.add_hints(["Minecraft Launcher", "Java Launcher", "Minecraft"].into_iter());
+        assert!(targets.valid());
+        targets.app = Some(730);
+        assert!(!targets.valid());
+        targets.app = None;
+        for term in ["Java Launcher", "Minecraft"] {
+            targets.launcher = Some(term.into());
+            assert!(!targets.valid());
+        }
+    }
+    #[test]
+    fn catalog_hints_are_bounded_and_never_enable_routing() {
+        let mut targets = Targets::default();
+        targets.add_hints(["Moon Racer"].into_iter());
+        assert!(targets.hints.is_empty() && !targets.enabled());
+        targets.hints.push("Moon Racer".into());
+        assert!(!targets.valid() && !targets.enabled());
+        targets.manual = true;
+        targets.add_hints(
+            [
+                " moon racer ",
+                "含汉字",
+                "*.exe",
+                "/app",
+                "123",
+                "Lunar Client",
+            ]
+            .into_iter(),
+        );
+        assert_eq!(targets.hints, ["Moon Racer", "Lunar Client"]);
+        let values = (0..MAX_NAMES)
+            .map(|i| format!("{i:0>127}x"))
+            .collect::<Vec<_>>();
+        targets.add_hints(values.iter().map(String::as_str));
+        targets.names = values;
+        assert_eq!(targets.hints.len(), MAX_NAMES);
+        assert!(targets.valid());
+        send(io::sink(), &Request::Activate(targets.clone())).unwrap();
+        targets.hints.push("extra".into());
+        assert!(!targets.valid());
+        targets.hints = vec!["x".repeat(129)];
+        assert!(!targets.valid());
+    }
+
     #[test]
     fn bounded_commands() {
         let (r, mut w) = UnixStream::pair().unwrap();

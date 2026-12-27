@@ -192,7 +192,7 @@ impl Profile {
         let mut result = Targets {
             app,
             manual: app.is_some() || !raw.trim().is_empty(),
-            names: Vec::new(),
+            ..Targets::default()
         };
         // Do not guess the semantics of additional identity requirements.
         if [
@@ -740,7 +740,9 @@ mod tests {
         );
         assert_eq!(targets.names, ["Alpha.exe", "app"]);
         assert!(targets.manual);
-        assert!(!hints(serde_json::json!({"killlist":[{"proc_name":"other.exe"}]})).enabled());
+        let mut web = hints(serde_json::json!({"killlist":[{"proc_name":"other.exe"}]}));
+        web.add_hints(["Example Store"].into_iter());
+        assert!(!web.enabled() && web.hints.is_empty());
         assert_eq!(
             hints(
                 serde_json::json!({"proc_name":"a.exe;b.exe","proc_name_whitelist":"b.exe;c.exe"})
@@ -748,11 +750,11 @@ mod tests {
             .names,
             ["b.exe"]
         );
-        assert!(
-            hints(serde_json::json!({"proc_name":"a.exe","publisher":"vendor"}))
-                .names
-                .is_empty()
-        );
+        let mut restricted =
+            hints(serde_json::json!({"proc_name":"Moon Racer.exe","publisher":"vendor"}));
+        restricted.add_hints(["Moon Racer"].into_iter());
+        assert!(restricted.names.is_empty() && restricted.manual);
+        assert_eq!(restricted.hints, ["Moon Racer"]);
         let java = hints(serde_json::json!({"proc_name":"java.exe;javaw.exe"}));
         assert!(java.names.is_empty() && java.manual);
     }

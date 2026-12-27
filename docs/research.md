@@ -49,6 +49,8 @@
 
 **Arch 桌面实测。** 《杀戮尖塔 2》运行时，用户的 systemd 实例显示独立的 `app-steam-app2868840-*.scope`，`ss -uapn --cgroup` 在该组下列出 30 个 UDP 套接字。5264 目录中该游戏的 PC 条目同时提供 `launcher_gids.Steam.launcher_gid` 和 `path`（`steam://rungameid/2868840`），均与 scope 的 AppID 一致。用户另在强制 Proton 启动时确认 scope 下有 Proton、wineserver 和游戏进程。后续使用临时包 `20261221.2-1` 时，用户观察到游戏出站和 TUN 均有流量，全球排名可以刷新。未单独核实排名请求路径或多人对局。
 
+**Steam 分组路径。** 同一台 Arch 桌面先后观察到 `app.slice/app-steam-app2868840-*.scope` 和 `app.slice/app-app2868840.slice/app-steam-app2868840-*.scope`。后一次 5267 目录和当前会话都给出 AppID 2868840，但只枚举 `app.slice` 的测试包 `20261227.1-1` 一直等待匹配。Kali 隔离测试复现了漏匹配，增加同 AppID 子目录后两种布局可同时命中，嵌套目录中相似 AppID 仍直连。用户升级到 `20261227.2-1` 后确认《杀戮尖塔 2》恢复自动匹配并有游戏流量。尚未确认是什么触发了桌面布局变化。
+
 **联合验证。** Kali 断网环境中临时扩展 5264 桥接夹具，按 cgroup 标记，经 veth、TUN 和官方 DLL 访问两个 UDP 对端和一个 TCP 服务，原 HTTP 与 UDP 自检同时通过。重选路由时源 IP 仍可能是原网卡地址，需要在工作进程为 TUN 回包提供返回宿主的路径。将这条规则置于本地投递之前会导致 HTTP 自检超时。
 
 [宿主夹具](verification.md#隔离网络回归)使用合成引擎验证动态 UDP 与 DNS 共存及异常回滚。[双出口对照](verification.md#steam-游戏分流)在 Kali 上使用 Arch 测试包 `20261220.1-1` 的控制端。同一用户访问相同地址和端口时，目标游戏进入游戏出口，普通程序、局域网目标和已有标记的包仍直连。游戏启动和重开时首包均进入游戏出口，不保证所有调度条件下都能赶上首包。先运行游戏时，两种 UDP 套接字均可随会话启停切换出口。未经过真实游戏节点，未验证未经请求的公网入站包或 P2P 打洞。
@@ -57,18 +59,24 @@
 
 ### 游戏身份与进程规则
 
-**离线目录。** 5264 的 `cache.data`（SHA-256 前缀 `9c5e97b8340c7e9c`）含 7,052 个 PC 条目。按 [目录读取逻辑](../crates/controld/src/catalog.rs) 排除 `forbid_search` 后，对 7,015 个可见条目核对 Steam AppID。以下按条目计，不能推算实际启动平台或流量覆盖率。
+**离线目录。** 5267 的 `cache.data`（SHA-256 前缀 `28f9c0324f56ba18`）含 7,150 个 PC 条目。按[目录读取逻辑](../crates/controld/src/catalog.rs)排除 `forbid_search` 后，对 7,112 个可见条目核对 Steam AppID。以下按条目计，不能推算实际启动平台或流量覆盖率。
 
 | 目录依据 | 条目数 |
 | --- | ---: |
-| `launcher_gids.Steam.launcher_gid` 有效，且与启动路径无冲突 | 5,500 |
-| 仅能从 `path` 的 `steam://rungameid/<数字>` 取值 | 115 |
-| 两处有效但冲突 | 5 |
-| 两处均无有效值 | 1,395 |
+| `launcher_gids.Steam.launcher_gid` 有效，且与启动路径无冲突 | 5,582 |
+| 仅能从 `path` 的 `steam://rungameid/<数字>` 取值 | 114 |
+| 两处有效但冲突 | 8 |
+| 两处均无有效值 | 1,408 |
 
-5,615 个可用条目对应 5,588 个 AppID。其中 27 个 AppID 各被两个条目共用，例如 DOTA2 国服和国际服。先固定用户选中的游戏和区服，再用 AppID 查找本机实例。不能由 AppID 反选区服。另有 17 个缺少 AppID 的条目在 `launch_platform` 或 `multi_launch_platform` 内带 Steam 启动链接，其中两个各有两个不同的链接，暂未用作匹配依据。
+5,696 个条目对应 5,669 个 AppID，其中 27 个 AppID 各被两个条目共用。先固定用户选中的游戏和区服，再查本机实例。其余 1,416 个条目中，17 个在 `launch_platform` 或 `multi_launch_platform` 内带 Steam 启动链接，其中两个各有两个不同的链接。57 个带其他平台的 `launcher_gid`，包括 Epic 28 个、Xbox 9 个，平台之间有重叠。未验证这些 ID 和 Linux 分组的对应关系。
 
-5256、5264 两份快照的 PC 条目顶层均无 `proc_name`。5264 可见条目中有 11 个带 `launch_reminder_conf[].proc_name`，35 条提醒的 `gid` 全部指向其他条目，例如 EA 条目中有 Apex 英雄的记录。此字段和动态配置中的 `killlist[].proc_name` 都不能当作本游戏的进程清单。
+5267 的 PC 条目顶层没有进程名、发布者或进程白名单。可见条目中有 11 个带 `launch_reminder_conf[].proc_name`，35 条提醒的 `gid` 全部指向其他条目。此字段和动态配置中的 `killlist[].proc_name` 都不能当作本游戏的进程清单。
+
+**搜索别名能否定位应用？** 对没有可用 Steam AppID 的 1,416 个条目，将 `search_key` 按分号拆分，保留含英文字母的纯 ASCII 词项。用目录的 `normalize` 归一化，在全部可见 PC 条目的名称、副标题、`search_key` 和 `search_string` 中按完整词项比较，以游戏 ID 去重。
+
+- 650 个条目有这类词项，其中 458 个至少有一个独占词项，另 192 个只有与其他条目共用的词项。包含 `launcher` 的独占词项仅涉及 25 个条目。这些数量不代表能识别本机程序。
+- 「我的世界Java版」只列 Xbox ID，启动路径为空。`Minecraft Launcher`、`Badlion Client` 和 `Lunar Client` 均只指向它。`Minecraft` 命中 3 个条目，`MC` 命中 4 个，`Prism Launcher` 没有命中。
+- 目录中唯一的词也会撞上其他软件。Kali 的 `xdg-desktop-portal-gtk.desktop` 显示名为 `Portal`，恰好只命中《分裂之门：竞技场战争》的 `search_string`。别名可用于缩小手动选择范围，单凭它无法确认应用归属。
 
 **5264 主程序静态分析。** `uu.exe` 在 `0x92db9f` 取应答的 `game`，于 `0x92dbda` 调用 `0x925a50`。以下地址均为此解析函数中的虚拟地址。5256、5263 也能找到这些进程名和流量字段的读取点，未逐版本验证执行语义。
 
@@ -79,7 +87,7 @@
 | `fuzzy_publisher`、`fuzzy_proc_name`、`overlap_proc_name` | `0x927c4a`、`0x927cca`、`0x927f0e` 分开读取。尚未确认模糊匹配算法或优先级 |
 | `tproxy_config`、`process_domain_restriction`、`main_traffic_rules` | `0x9270e9`、`0x9273ed`、`0x927a1d`。流量限制与进程名分开解析，各模式的生效条件待验证 |
 
-**运行样本与边界。** 5264 目录中「我的世界Java版」的 `launcher_gids` 只有 Xbox。[PR #1 作者的智能匹配记录](https://github.com/InklingYoshi584/uu-linux-hybrid/blob/0c38e527c9318a2d7b63fc30c14547eec9b3ae05/docs/process-mode-research.md#profile-facts-我的世界java版-智能匹配)中，`game.proc_name` 包含 `java.exe` 和 `javaw.exe`，代理节点的 ACL 还按进程列出了端口限制。该样本未经本项目复测。仅凭 Java 进程名无法区分游戏和其他 JVM 应用，也不能据此推断路由节点采用同一套规则。
+**运行样本与边界。** [PR #1 作者的智能匹配记录](https://github.com/InklingYoshi584/uu-linux-hybrid/blob/0c38e527c9318a2d7b63fc30c14547eec9b3ae05/docs/process-mode-research.md#profile-facts-我的世界java版-智能匹配)列出了 Java 进程及代理节点端口限制。本项目的 [5265 单次查询](#进程与端口规则)也观察到 `java.exe` 和 `javaw.exe`，发布者和进程白名单均非空。按当前 [routing_targets](../crates/controld/src/acceleration.rs) 逻辑，发布者条件会阻止自动提取进程名，仍允许手动选择。即使只有这两个进程名，[exact_name](../crates/hostd/src/protocol.rs) 也会排除通用 Java 运行时。未查询 5267 的在线配置。
 
 [控制端](../crates/controld/src/control.rs)按游戏和区服查询配置，启动时可能重新查询并复核所选节点。进程线索取自本次启动最终采用的 [Profile](../crates/controld/src/acceleration.rs) 中的 `game`，避免复用详情页旧值。`array[].type` 只描述节点类型。路由链路将节点 ACL 交给官方 DLL。Linux 端单独用进程名定位现有分组。尚无足够运行样本统计动态字段覆盖率。
 
@@ -103,7 +111,26 @@
 - 测试进程使用独立 cgroup 命名空间时，自身看到 `/`，外部仍能读到完整路径。另一个进程与启动器同组但使用独立网络命名空间，其本地发包未命中启动器所在网络的 output 规则。PID、分组和网络归属需要由宿主侧核对。
 - 游戏与启动器共用一个服务分组时，规则同时覆盖启动器和后加入的同组进程。游戏退出后组仍然存在，其他进程继续命中。仅凭 `.scope`、`.service` 后缀或一次进程计数无法证明分组专用。自动匹配仍需检查成员，手动确认整组后按分组生命周期管理。
 
-**Minecraft Java 版实机分组。** 用户在 Arch KDE 桌面启动游戏后，检查 Java 所在的 `app-minecraft\x2dlauncher@….service`，其中有 11 个启动器进程、1 个 `plasma-browser-…` 进程及 1 个 Java 进程。分组由启动器与游戏共享，搜索 Java 可以定位整组。使用临时 Arch 包 `20261221.3-1` 时，用户两次重启启动器并进入游戏，每次手动绑定均生效，网页可见游戏出站流量。该计数覆盖整个分组，未单独确认 Java 与多人服务器之间的往返流量。
+**Minecraft Java 版实机分组。** Arch KDE 上有 `minecraft-launcher.desktop`，启动器映像名为 `minecraft-launcher`，所在叶子组为 `app-minecraft\x2dlauncher@….service`。取出单元名中的应用名并还原转义后，三者均与 5267 目录别名 `Minecraft Launcher` 归一化为 `minecraftlauncher`。
+
+- 两次进入游戏都看到一个 Java 进程，父进程名为 `minecraft-launcher`。两者同组，与采集脚本共用网络命名空间。只打开启动器时没有 Java，但分组和启动器已存在。
+- 关闭窗口后游戏仍在原组，启动器进程从 11 个减为 10 个，两个 bwrap 进程消失。全部退出后原组已无可见进程，重开时分组路径与 inode 的组合发生变化。单元名样式相同，不能沿用旧绑定。
+- 该样本能定位启动器，无法仅靠名称判断游戏是否已启动。组内还有未分类成员，未在实机上同时运行多个实例或无关 JVM。此前使用临时 Arch 包 `20261221.3-1` 时，两次手动绑定均有游戏出站计数，计数覆盖整组，未单独确认 Java 与多人服务器之间的往返流量。
+
+### 启动器与共享分组
+
+Kali、Linux 7.3.7、systemd 262。在独立网络命名空间中用临时用户单元、模拟启动器和 OpenJDK 25 空测试类调用现有 [Discovery](../crates/hostd/src/discovery.rs)。只验证分组发现和选择，未运行真实 Minecraft 或连接节点。
+
+| 对照 | 观察 |
+| --- | --- |
+| 相同的桌面入口，文件名不同 | 用 `systemd-xdg-autostart-generator` 生成的服务名跟随文件名，`minecraft-launcher.desktop` 对应 `app-minecraft\x2dlauncher@autostart.service`。在 Xvfb 和私有会话总线下用 `gio launch`、`gtk-launch` 打开同一入口，进程均继承调用者分组。不能假定存在独立单元 |
+| 两组独立的 `minecraft-launcher`，人为给定精确映像名 | 起初自动命中两组。一组加入 Java 和辅助进程后，只命中另一组。手动搜索 `Minecraft Launcher` 返回零组，搜索 `minecraft-launcher` 可找到两组。手动搜索按映像名或 PID，不查目录别名 |
+| 同组分别启动模拟游戏和无关 Java 类 | 两者的映像名、启动器与分组相同。启动器和 Java 同时存在也无法确定运行了哪款游戏。按 Java PID 手动确认整组后，成员变化不解除绑定 |
+| 关闭启动器 | `ExitType=cgroup` 下只剩 Java，原组和手动绑定保留。`ExitType=main` 下该服务的 Java 随主进程退出，分组消失。销毁后重建同名单元，inode 改变，旧绑定不继承 |
+| Bubblewrap 0.13.1 模拟 Flatpak 风格的 scope | 独立 PID 和 cgroup 命名空间内看到 `/`，外部按 PID 仍可预览包含 bwrap 的整组。再隔离网络命名空间后，预览返回空。未安装 Flatpak，未验证实际打包应用 |
+| Wine 11.0，两个服务共用前缀，运行相同的测试 PE | 两个 PID 均能预览出 PE 名称，自动匹配只接受包含 wineserver 的那组 |
+
+Arch 测试包 `20261227.1-1` 在「绑定应用」中为 Minecraft Java 版推荐了一个正确分组，用户确认后观察到游戏出站。5267 目录中也有 DoFus 和 WAKFU 共用 `Ankama Launcher` 的情况，所以[启动器自动匹配](project.md#游戏分流)排除多游戏共用的别名。Kali 隔离测试已验证启动器子进程、双实例撤销与恢复、整组重建，以及相同映像位于其他单元或无关父进程下时保持直连。用户随后在 Arch 上用测试包 `20261227.3-1` 确认 Minecraft Java 版可自动匹配。目前只实测了这一款非 Steam 游戏，其他启动器可按[分组核对步骤](verification.md#启动器分组核对)验证。
 
 ### 游戏分流的会话与权限边界
 

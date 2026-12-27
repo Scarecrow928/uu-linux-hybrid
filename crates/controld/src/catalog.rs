@@ -50,6 +50,8 @@ struct CacheGame {
 struct Game {
     #[serde(skip)]
     steam_id: Option<u32>,
+    #[serde(skip)]
+    search_key: String,
     #[serde(skip_serializing)]
     logo: Option<String>,
     #[serde(skip_serializing)]
@@ -236,6 +238,42 @@ fn steam_catalog_identity() {
     }
 }
 
+#[test]
+fn only_unique_pc_launcher_aliases_are_automatic() {
+    let row = |id: &str, terms: &str| {
+        serde_json::json!({
+            "gid":id,"name":"示例","subname":"","type":"client","free":false,
+            "forbid_search":false,"search_key":terms,"search_string":""
+        })
+    };
+    let game = row("one", "Minecraft Launcher;Lunar Client");
+    let catalog = |rows| {
+        Catalog::from_cache(
+            serde_json::from_value(serde_json::json!({
+                "result":200,"array":rows
+            }))
+            .unwrap(),
+        )
+    };
+    let single = catalog(vec![game.clone()]);
+    let hints = vec!["Minecraft Launcher".to_string(), "Lunar Client".to_string()];
+    assert_eq!(
+        single.unique_launcher("one", &hints).as_deref(),
+        Some("Minecraft Launcher")
+    );
+    for duplicate in ["Minecraft-Launcher", "MinecraftLauncher.EXE"] {
+        let shared = catalog(vec![game.clone(), row("two", duplicate)]);
+        assert_eq!(shared.unique_launcher("one", &hints), None);
+    }
+    let mut capped = hints.clone();
+    capped.resize(uu_linux_hybrid_hostd::protocol::MAX_NAMES, "other".into());
+    assert_eq!(single.unique_launcher("one", &capped), None);
+    assert_eq!(
+        catalog(vec![game]).unique_launcher("one", &["A Launcher".into(), "B Launcher".into()]),
+        None
+    );
+}
+
 impl Catalog {
     pub fn list_timestamp(&self) -> &str {
         &self.list_timestamp
@@ -254,9 +292,44 @@ impl Catalog {
         profile: &uu_linux_hybrid::acceleration::Profile,
     ) -> uu_linux_hybrid_hostd::protocol::Targets {
         match self.game(id) {
-            Some(game) if game.platform == "client" => profile.routing_targets(game.steam_id),
+            Some(game) if game.platform == "client" => {
+                let mut targets = profile.routing_targets(game.steam_id);
+                targets.add_hints(
+                    [&game.search_key, &game.name, &game.subtitle]
+                        .into_iter()
+                        .flat_map(|field| field.split(';')),
+                );
+                if targets.app.is_none() && targets.manual {
+                    targets.launcher = self.unique_launcher(id, &targets.hints);
+                }
+                targets
+            }
             _ => Default::default(),
         }
+    }
+
+    fn unique_launcher(&self, id: &str, hints: &[String]) -> Option<String> {
+        use uu_linux_hybrid_hostd::protocol::{MAX_NAMES, launcher_alias};
+        // At the preview limit we cannot tell whether other aliases were omitted.
+        if hints.len() >= MAX_NAMES {
+            return None;
+        }
+        let mut aliases = hints.iter().filter(|s| launcher_alias(s));
+        let alias = aliases.next()?;
+        if aliases.next().is_some() {
+            return None;
+        }
+        // Catalog search drops punctuation, while hostd strips the .exe suffix.
+        let key = normalize(alias);
+        let exe = format!("{key}exe");
+        if self.entries.iter().any(|e| {
+            e.game.platform == "client"
+                && e.game.id != id
+                && e.terms.iter().any(|term| term == &key || term == &exe)
+        }) {
+            return None;
+        }
+        Some(alias.clone())
     }
 
     fn game(&self, id: &str) -> Option<&Game> {
@@ -303,6 +376,10 @@ impl Catalog {
                 "目录快照状态无效",
             ));
         }
+        Ok(Self::from_cache(cache))
+    }
+
+    fn from_cache(cache: Cache) -> Self {
         let entries = cache
             .array
             .into_iter()
@@ -336,6 +413,7 @@ impl Catalog {
                             .then(|| steam_id(&game.launcher_gids, game.path.as_str()))
                             .flatten(),
                         id: game.gid,
+                        search_key: game.search_key,
                         logo: game.logo_url,
                         card: game.card_url,
                         name: game.name,
@@ -346,10 +424,10 @@ impl Catalog {
                 }
             })
             .collect();
-        Ok(Self {
+        Self {
             entries,
             list_timestamp: cache.list_timestamp,
-        })
+        }
     }
 
     fn search(&self, filters: &Filters) -> GamePage<'_> {

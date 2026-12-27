@@ -601,6 +601,9 @@ async fn start_game(
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum GroupAction {
+    Suggest {
+        id: u64,
+    },
     Inspect {
         id: u64,
         query: String,
@@ -621,6 +624,7 @@ async fn application_groups(
 ) -> Result<Json<Value>, HttpError> {
     use uu_linux_hybrid_hostd::protocol::{Event, MAX_SELECT, Request};
     let (id, request) = match action {
+        GroupAction::Suggest { id } => (id, Request::Suggest),
         GroupAction::Inspect { id, query } if !query.trim().is_empty() && query.len() <= 64 => {
             (id, Request::Inspect { query })
         }

@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 SCRIPT = [sys.executable, "-u", str(Path(__file__).resolve())]
-SCOPE = ["systemd-run", "--user", "--scope", "--quiet", "--slice=app.slice"]
+SCOPE = ["systemd-run", "--user", "--scope", "--quiet"]
 TARGET = ("198.51.100.91", 42001)
 OTHER = ("203.0.113.88", 42002)
 LAN = ("192.168.1.91", 42001)
@@ -74,7 +74,16 @@ def game(netns):
         connected.connect(TARGET)
         for line in sys.stdin:
             command = line.strip()
-            if command == "start":
+            if command == "share":
+                with process(os.environ["UU_FIXTURE_PYTHON"], "-c", "import sys; sys.stdin.read()"):
+                    print("shared")
+                    if sys.stdin.readline().strip() != "udp":
+                        raise RuntimeError("缺少共享分组出口检查")
+                    print(udp_path(s, TARGET))
+                    if sys.stdin.readline().strip() != "exit":
+                        raise RuntimeError("缺少退出辅助进程命令")
+                print("exited")
+            elif command == "start":
                 # A new game process inherits the existing launcher's group.
                 with process(*SCRIPT, "game", netns) as child:
                     print(read(child))
@@ -213,14 +222,14 @@ def network_state():
 
 
 @contextmanager
-def session(binary, *, app=None, names=(), initial, groups=0, source=None, partial=False):
+def session(binary, *, app=None, names=(), hints=(), launcher=None, initial, groups=0, source=None, partial=False):
     before = network_state()
     with process("unshare", "-n", *SCRIPT, "peer", "game") as engine:
         expect(engine, "ready")
         with process(binary, "--host-ingress-fixture-helper", str(engine.pid)) as helper:
             event(helper, "link_ready")
             expect(engine, "listening", "uuingress0 198.18.0.2/30 198.18.0.1")
-            send(helper, "activate", app=app, names=list(names), manual=True)
+            send(helper, "activate", app=app, names=list(names), hints=list(hints), launcher=launcher, manual=True)
             revision = routing(helper, initial, groups, source)
             event(helper, "host_ready")
             yield helper, revision
@@ -234,8 +243,9 @@ def session(binary, *, app=None, names=(), initial, groups=0, source=None, parti
         raise RuntimeError("停止后隔离网络状态未恢复")
 
 
-def launch(unit, executable=SCRIPT, action="game"):
-    return process(*SCOPE, f"--unit={unit}", *executable, action, os.readlink("/proc/self/ns/net"))
+def launch(unit, executable=SCRIPT, action="game", *, slice_name="app.slice"):
+    return process(*SCOPE, f"--slice={slice_name}", f"--unit={unit}", *executable, action,
+                   os.readlink("/proc/self/ns/net"))
 
 
 def started(client, wanted=None):
@@ -246,12 +256,13 @@ def started(client, wanted=None):
 
 
 def check_steam(binary, app):
-    def steam(number, appid=app):
-        return launch(f"app-steam-app{appid}-{number}")
+    def steam(number, appid=app, *, nested=False):
+        parent = f"app-app{app}.slice" if nested else "app.slice"
+        return launch(f"app-steam-app{appid}-{number}", slice_name=parent)
 
     with session(binary, app=app, initial="waiting") as (helper, _):
         for attempt in (1, 2):
-            with steam(attempt) as client:
+            with steam(attempt, nested=attempt == 2) as client:
                 _, first = started(client)
                 print(f"第 {attempt} 次启动的首包出口为 {first}。")
                 routing(helper, "bound", 1, "steam")
@@ -261,7 +272,7 @@ def check_steam(binary, app):
                     expect(client, "direct", command)
             routing(helper, "waiting", 0)
 
-    with steam(3) as client, steam(3, app * 10) as prefix:
+    with steam(3, nested=True) as client, steam(3, app * 10, nested=True) as prefix:
         started(client, "direct")
         started(prefix, "direct")
         expect(client, "direct", "connected")
@@ -290,7 +301,7 @@ def check_steam(binary, app):
             expect(client, "game", "udp")
         expect(client, "direct", "udp")
         expect(client, "direct", "connected")
-    print("已验证 Steam 多分组、前缀隔离、重新绑定计数和停止回滚。")
+    print("已验证 Steam 直属与嵌套分组、前缀隔离、重新绑定计数和停止回滚。")
 
 
 def shared_game(netns):
@@ -320,7 +331,33 @@ def check_native(binary, tag, directory):
             second_pid, _ = started(second, "direct")
             check_manual(binary, name, first, first_pid, second, second_pid, shared)
     print("已验证原生自动匹配、共享组跳过、手动多选、恢复自动及半包回滚。")
-    check_launcher(binary, tag, native, name)
+    check_application(binary, tag, directory)
+    check_launcher(binary, tag, directory)
+
+
+def check_application(binary, tag, directory):
+    image = Path(directory) / f"moon-racer{tag}"
+    shutil.copy2(sys.executable, image)
+    native = [str(image), *SCRIPT[1:]]
+    with launch(f"app-moon_racer{tag}", native) as first, \
+            launch(f"app-moon.racer{tag}", native) as second, \
+            launch(f"app-unrelated{tag}", native) as other:
+        for client in (first, second, other):
+            started(client, "direct")
+        with session(binary, names=[f"Moon Racer{tag}.EXE"], initial="bound",
+                     groups=2, source="process") as (helper, _):
+            expect(first, "game", "tcp")
+            expect(second, "game", "connected")
+            expect(other, "direct", "udp")
+            expect(first, "shared", "share")
+            routing(helper, "bound", 1, "process")
+            expect(first, "direct", "udp")
+            expect(second, "game", "udp")
+            expect(first, "exited", "exit")
+            routing(helper, "bound", 2, "process")
+            expect(first, "game", "udp")
+        expect(second, "direct", "udp")
+    print("已验证归一化名称与应用单元同时匹配、共享时撤销、恢复及回滚。")
 
 
 def check_manual(binary, name, first, first_pid, second, second_pid, shared):
@@ -353,24 +390,74 @@ def check_manual(binary, name, first, first_pid, second, second_pid, shared):
     expect(first, "direct", "udp")
 
 
-def check_launcher(binary, tag, native, name):
+def check_launcher(binary, tag, directory):
+    name = "uu-launcher"
+    image = Path(directory) / name
+    shutil.copy2(sys.executable, image)
+    native = [str(image), *SCRIPT[1:]]
     # Match the escaped, instantiated user service used by KDE launchers.
     # The user manager is outside the test namespaces. Enter both before any traffic.
-    def service():
+    def service(instance=tag, wrapper=()):
         return process("systemd-run", "--user", "--quiet", "--collect", "--wait", "--pipe",
-                       "--slice=app.slice", rf"--unit=app-uu\x2dlauncher@{tag}.service",
+                       "--slice=app.slice", rf"--unit=app-uu\x2dlauncher@{instance}.service",
                        "--setenv=UU_TUN_PARENT_NETNS", "--setenv=UU_FIXTURE_PYTHON",
                        "nsenter", "--preserve-credentials", "--target", str(tag), "--user", "--net",
-                       "--", *native, "shared", os.readlink("/proc/self/ns/net"))
+                       "--", *wrapper, *native, "shared", os.readlink("/proc/self/ns/net"))
 
-    with session(binary, initial="waiting") as (helper, _):
+    with session(binary, hints=["UU Launcher"], launcher="UU Launcher", initial="waiting") as (helper, _):
+        with service() as launcher:
+            started(launcher)
+            routing(helper, "bound", 1, "process")
+            expect(launcher, "game", "tcp")
+            expect(launcher, "game", "start")
+            read(launcher)
+            expect(launcher, "exited", "exit")
+            with service(f"{tag}b") as other:
+                started(other)
+                routing(helper, "waiting", 0)
+                expect(launcher, "direct", "udp")
+                expect(other, "direct", "udp")
+                send(helper, "suggest")
+                if len(event(helper, "selection")["groups"]) != 2:
+                    raise RuntimeError("多实例必须保留手动选择")
+            routing(helper, "bound", 1, "process")
+            expect(launcher, "game", "udp")
+        routing(helper, "waiting", 0)
+        with service() as replacement:
+            started(replacement)
+            routing(helper, "bound", 1, "process")
+            expect(replacement, "game", "udp")
+        routing(helper, "waiting", 0)
+        with launch(f"app-unrelated{tag}", native) as wrong_unit:
+            pid, _ = started(wrong_unit, "direct")
+            group_id(inspect(helper, pid), pid)
+            expect(wrong_unit, "direct", "udp")
+    # Matching both image and service name is insufficient if the unit has an unrelated root.
+    wrapper = [sys.executable, "-c", "import subprocess,sys; sys.exit(subprocess.call(sys.argv[1:]))"]
+    with service(wrapper=wrapper) as unrelated:
+        pid, _ = started(unrelated, "direct")
+        with session(binary, hints=["UU Launcher"], launcher="UU Launcher", initial="waiting") as (helper, _):
+            group_id(inspect(helper, pid), pid)
+            expect(unrelated, "direct", "udp")
+    print("已验证唯一启动器、子进程、双实例撤销和恢复、重建、不同名单元与无关父进程。")
+
+    with session(binary, hints=["UU Launcher"], initial="waiting") as (helper, _):
         with service() as launcher:
             launcher_pid, _ = started(launcher, "direct")
             # Bind before the first game exists, then switch back to automatic.
-            selection = inspect(helper, launcher_pid)
+            stale = inspect(helper, launcher_pid)
+            send(helper, "suggest")
+            selection = event(helper, "selection")
+            if len(selection["groups"]) != 1 or selection["groups"][0]["members"][0]["name"] != name:
+                raise RuntimeError("目录别名未推荐启动器分组")
+            bind(helper, stale, group_id(stale, launcher_pid))
+            rejected(helper)
+            expect(launcher, "direct", "udp")
             bind(helper, selection, group_id(selection, launcher_pid))
             routing(helper, "bound", 1, "manual")
             event(helper, "applied")
+            send(helper, "suggest")
+            rejected(helper)
             expect(launcher, "game", "start")
             read(launcher)
             expect(launcher, "exited", "exit")
@@ -442,7 +529,7 @@ def check(binary):
         ip("route", "add", "default", "via", "192.0.2.2")
         expect(direct, "listening", "uplink 192.0.2.2/30 192.0.2.1")
         check_incomplete_activation(binary)
-        check_steam(binary, 80000000 + tag)
+        check_steam(binary, int(os.environ["UU_FIXTURE_APP"]))
         with tempfile.TemporaryDirectory(prefix="uu-game-fixture-") as directory:
             check_native(binary, tag, directory)
 
@@ -458,10 +545,21 @@ def run(binary):
         sys.exit(f"找不到 {binary}，请指定已构建或安装的控制端路径。")
     env = {k: v for k, v in os.environ.items() if not k.startswith("UU_")}
     env["UU_TUN_PARENT_NETNS"] = os.readlink("/proc/self/ns/net")
-    sp.run(["timeout", "-k", "2", "90", "unshare", "-Urn", *SCRIPT, "check", binary],
-           env=env, check=True)
+    # systemd retains the per-game slice even after the last test scope exits.
+    uid = os.getuid()
+    env["UU_FIXTURE_APP"] = str(80000000 + os.getpid())
+    unit = f"app-app{env['UU_FIXTURE_APP']}.slice"
+    parent = Path(f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice") / unit
+    if parent.exists():
+        sys.exit("测试用 Steam 分组已经存在，请重新运行。")
+    try:
+        sp.run(["timeout", "-k", "2", "90", "unshare", "-Urn", *SCRIPT, "check", binary],
+               env=env, check=True)
+    finally:
+        if parent.exists() and not any(p.is_dir() for p in parent.iterdir()):
+            sp.run(["systemctl", "--user", "stop", unit], check=True)
     # The built-in TUN and crash recovery fixture recognises this test AppID.
-    sp.run([*SCOPE, f"--unit=app-steam-app99999999-{os.getpid()}", binary, "--check-host-link"],
+    sp.run([*SCOPE, "--slice=app.slice", f"--unit=app-steam-app99999999-{os.getpid()}", binary, "--check-host-link"],
            env=env, check=True)
 
 

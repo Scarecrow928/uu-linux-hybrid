@@ -10,7 +10,6 @@ pub(super) struct GameRoutes {
     mark: String,
     sampler: Option<traffic::Sampler>,
     groups: Groups,
-    watch: Option<fs::File>,
     next: Instant,
     status: Option<Routing>,
 }
@@ -43,40 +42,13 @@ pub(super) fn cleanup(id: u32) -> io::Result<()> {
     firewall.and(policy_rule("del", id))
 }
 
-// Watch before the first scan. Reconcile periodically even if the directory
-// is recreated, the event queue overflows or inotify is unavailable.
-fn watch(root: &Path) -> io::Result<fs::File> {
-    let path = std::ffi::CString::new(
-        Path::new("/sys/fs/cgroup")
-            .join(root)
-            .as_os_str()
-            .as_encoded_bytes(),
-    )?;
-    let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let file = unsafe { fs::File::from_raw_fd(fd) };
-    if unsafe {
-        libc::inotify_add_watch(
-            fd,
-            path.as_ptr(),
-            libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVE,
-        )
-    } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(file)
-}
-
 impl GameRoutes {
     pub(super) fn watch_fd(&self) -> i32 {
-        self.watch.as_ref().map_or(-1, AsRawFd::as_raw_fd)
+        self.discovery.watch.as_ref().map_or(-1, AsRawFd::as_raw_fd)
     }
     pub(super) fn changed(&mut self) {
         let mut buf = [0; 4096];
-        if let Some(file) = &mut self.watch {
+        if let Some(file) = &mut self.discovery.watch {
             let _ = file.read(&mut buf);
         }
         self.next = Instant::now();
@@ -106,7 +78,6 @@ impl GameRoutes {
             uid,
             firewall: firewall(id),
             mark: mark(id),
-            watch: targets.app.and_then(|_| watch(&root).ok()),
             discovery: Discovery::new(uid, root, targets)?,
             sampler: None,
             groups: Groups::new(),
@@ -143,10 +114,12 @@ impl GameRoutes {
             self.sampler = None;
             let config = self.rules(&groups);
             if nft(&config).is_err()
-                || (source == Some(protocol::Source::Manual)
-                    && groups
-                        .iter()
-                        .any(|(path, &inode)| !discovery::same_group(path, inode)))
+                || (matches!(
+                    source,
+                    Some(protocol::Source::Manual | protocol::Source::Process)
+                ) && groups
+                    .iter()
+                    .any(|(path, &inode)| !discovery::same_group(path, inode)))
             {
                 // A failed transaction leaves old rules. A reused path may name a new group.
                 DnsRedirect::remove(&self.firewall)?;
@@ -203,11 +176,11 @@ impl GameRoutes {
             .as_ref()
             .is_some_and(|s| s.state == State::Waiting);
         let binding = match command {
+            Request::Suggest if waiting => {
+                return Ok(self.discovery.suggest().unwrap_or_else(reject));
+            }
             Request::Inspect { query } if waiting => {
-                return Ok(match self.discovery.inspect(&query) {
-                    Ok(selection) => selection,
-                    Err(e) => reject(e),
-                });
+                return Ok(self.discovery.inspect(&query).unwrap_or_else(reject));
             }
             Request::Bind {
                 revision,

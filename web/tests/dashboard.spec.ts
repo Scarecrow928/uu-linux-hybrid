@@ -882,12 +882,60 @@ test('引擎异步失败后，详情与概览显示原因并可进入诊断', as
   await expect(page).toHaveURL(/#debug$/)
 })
 
+test('展开才查找应用，刷新后可直接确认单个推荐', async ({ page }) => {
+  const active = { ...session, routing: waiting }
+  const backend = await fixture(page, { active, account: { ...signedOut, authenticated: true } })
+  const unit = 'app-minecraft\\x2dlauncher@3c508d78a74843f9a7e905fd0d298e23.service'
+  const group = { id: 7, unit, members: [{ pid: 51, name: 'minecraft-launcher' }, { pid: 73, name: 'java' }] }
+  let requests = 0
+  await page.route('**/api/acceleration/groups', route => {
+    const body = route.request().postDataJSON()
+    if (body.action === 'suggest') {
+      expect(body).toEqual({ id: session.id, action: 'suggest' })
+      requests++
+      const groups = requests === 1 ? [] : requests === 2 ? [group, { ...group, id: 8, unit: 'app-other.service' }] : [group]
+      return route.fulfill({ json: { revision: requests, groups } })
+    }
+    expect(body).toEqual({ action: 'bind', id: session.id, group_ids: [7], revision: 3 })
+    backend.state.active = { ...active, routing: { state: 'bound', source: 'manual', groups: 1, revision: 2, units: [unit] } }
+    return route.fulfill({ json: {} })
+  })
+  await page.goto('/#game/steam')
+  const entry = page.getByText('绑定应用', { exact: true })
+  await expect(entry).toBeVisible()
+  expect(requests).toBe(0)
+  await entry.click()
+  await expect(page.getByText(/暂无推荐/)).toBeVisible()
+  const refresh = page.getByRole('button', { name: '刷新推荐' })
+  await refresh.click()
+  await expect(page.getByRole('checkbox')).toHaveCount(2)
+  await expect(page.getByRole('button', { name: '确认绑定' })).toBeDisabled()
+  await page.getByRole('checkbox').last().check()
+  await refresh.click()
+  const bind = page.getByRole('button', { name: '绑定此组' })
+  await expect(bind).toBeVisible()
+  await expect(page.getByRole('checkbox')).toHaveCount(0)
+  await expect(page.getByText('app-minecraft-launcher@….service')).toBeVisible()
+  await page.getByText('2 个进程').click()
+  await expect(page.getByText(unit)).toBeVisible()
+  await page.getByText('2 个进程').click()
+  for (const width of [1280, 375]) {
+    await page.setViewportSize({ width, height: 820 })
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
+    await page.locator('.game-actions').screenshot({ path: 'test-results/suggestion-' + width + '.png', animations: 'disabled' })
+  }
+  expect(requests).toBe(3)
+  await bind.click()
+  await expect(page.getByText('手动绑定 · 1 个分组')).toBeVisible()
+})
+
 test('从游戏详情手动绑定应用并恢复自动匹配', async ({ page }) => {
   const backend = await fixture(page, { active: { ...session, routing: waiting }, account: { ...signedOut, authenticated: true } })
   let rejectBinding = true
   await page.route('**/api/acceleration/groups', route => {
     const body = route.request().postDataJSON()
     expect(body.id).toBe(backend.state.active?.id)
+    if (body.action === 'suggest') return route.fulfill({ json: { revision: 80, groups: [] } })
     if (body.action === 'inspect') {
       expect(['game', '51']).toContain(body.query)
       const groups = [
@@ -910,7 +958,7 @@ test('从游戏详情手动绑定应用并恢复自动匹配', async ({ page }) 
 
   await page.setViewportSize({ width: 375, height: 840 })
   await page.goto('/#game/steam')
-  const entry = page.getByText('手动绑定应用', { exact: true })
+  const entry = page.getByText('绑定应用', { exact: true })
   const input = page.getByRole('textbox', { name: '进程名或 PID' })
   const search = page.getByRole('button', { name: '搜索分组' })
   const bind = page.getByRole('button', { name: '确认绑定' })
@@ -926,7 +974,7 @@ test('从游戏详情手动绑定应用并恢复自动匹配', async ({ page }) 
     await expect(page.getByText('java', { exact: true })).toBeHidden()
     await page.getByText('3 个进程', { exact: true }).click()
     await expect(page.getByText('java', { exact: true })).toBeVisible()
-    await expect(page.getByText(/app-minecraft/)).toBeVisible()
+    await expect(page.getByText('app-minecraft-launcher@….service')).toBeVisible()
     await expect(bind).toBeDisabled()
     await page.getByRole('checkbox', { name: /PID 51/ }).check()
     if (query === 'game') await page.getByRole('checkbox', { name: /PID 52/ }).check()
@@ -1020,7 +1068,7 @@ test('网页加速不展示分组，等待、降级与停止时清除旧的命�
   await hero.getByRole('link', { name: session.game }).click()
   await expect(page.getByText('网页加速')).toBeVisible()
   await expect(page.locator('.progress-segments')).toHaveCount(0)
-  await expect(page.getByText('手动绑定应用')).toHaveCount(0)
+  await expect(page.getByText('绑定应用', { exact: true })).toHaveCount(0)
   backend.state.active = { ...session, routing: steamBound }
   await expect(page.getByText('app-steam-app730-42.scope')).toBeVisible()
   backend.state.active = { ...session, routing: waiting }

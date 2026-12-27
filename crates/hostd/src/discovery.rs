@@ -1,10 +1,14 @@
 //! Only inspect existing, user-owned application groups. Never move tasks.
+mod names;
+
 use super::*;
 use protocol::{ApplicationGroup, MAX_RESULTS, MAX_SELECT, Process, Selection, Source, Targets};
 use std::{collections::BTreeMap, os::unix::fs::DirEntryExt};
 
 pub(super) type Groups = BTreeMap<PathBuf, u64>;
 const CGROUP: &str = "/sys/fs/cgroup";
+const MAX_HITS: usize = 256;
+const TOO_MANY: &str = "匹配结果过多，请输入更具体的进程名或 PID。";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Candidate {
@@ -19,9 +23,12 @@ struct Candidate {
 
 pub(super) struct Discovery {
     root: PathBuf,
+    pub(super) watch: Option<fs::File>,
     uid: u32,
     net: (u64, u64),
     targets: Targets,
+    native_names: BTreeSet<String>,
+    suggestions: Option<names::Suggestions>,
     // One matching process per group, used only until confirmation.
     preview: Vec<Candidate>,
     revision: u64,
@@ -69,14 +76,11 @@ fn identity(path: &Path) -> io::Result<(u64, u64)> {
     let m = path.metadata()?;
     Ok((m.dev(), m.ino()))
 }
-fn start_time(dir: &Path) -> Option<u64> {
+// /proc/PID/stat fields 4 (parent) and 22 (start time), after the final ')'.
+fn process_stat(dir: &Path) -> Option<(u32, u64)> {
     let stat = fs::read_to_string(dir.join("stat")).ok()?;
-    stat.rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    Some((fields.nth(1)?.parse().ok()?, fields.nth(17)?.parse().ok()?))
 }
 
 fn wine_loader(image: &str) -> bool {
@@ -154,6 +158,16 @@ impl Discovery {
             uid,
             root,
             net: identity(Path::new("/proc/self/ns/net"))?,
+            watch: targets.app.and_then(|_| {
+                let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+                (fd >= 0).then(|| unsafe { fs::File::from_raw_fd(fd) })
+            }),
+            suggestions: names::Suggestions::new(&targets),
+            native_names: targets
+                .names
+                .iter()
+                .filter_map(|s| names::image(s))
+                .collect(),
             targets,
             preview: Vec::new(),
             revision: 0,
@@ -190,7 +204,7 @@ impl Discovery {
         if name.len() > 128 || name.chars().any(char::is_control) || !filter(&name) {
             return None;
         }
-        let started = start_time(&dir)?;
+        let (_, started) = process_stat(&dir)?;
         if identity(&dir.join("ns/net")).ok()? != self.net {
             return None;
         }
@@ -205,7 +219,7 @@ impl Discovery {
         }
         let executable = identity(&exe).ok()?;
         if dir.metadata().ok()?.uid() != self.uid
-            || start_time(&dir)? != started
+            || process_stat(&dir)?.1 != started
             || exe.read_link().ok()? != image
         {
             return None;
@@ -230,11 +244,32 @@ impl Discovery {
     }
     fn steam(&self, app: u32) -> io::Result<Groups> {
         let mut groups = Groups::new();
-        for entry in fs::read_dir(Path::new(CGROUP).join(&self.root))? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if let Some(n) = name.to_str().filter(|n| matches_scope(n, app)) {
-                groups.insert(self.root.join(n), entry.ino());
+        // Steam may put the scope directly in app.slice or in a per-AppID slice.
+        // Watch both parents before scanning. The nested slice can be recreated
+        // between launches. Periodic scans still work when inotify is unavailable.
+        let slice = self.root.join(format!("app-app{app}.slice"));
+        for parent in [&self.root, &slice] {
+            let dir = Path::new(CGROUP).join(parent);
+            if let Some(watch) = &self.watch {
+                let path = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes())?;
+                unsafe {
+                    libc::inotify_add_watch(
+                        watch.as_raw_fd(),
+                        path.as_ptr(),
+                        libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVE,
+                    );
+                }
+            }
+            let entries = match fs::read_dir(dir) {
+                Err(e) if parent == &slice && e.kind() == io::ErrorKind::NotFound => continue,
+                result => result?,
+            };
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name();
+                if let Some(n) = name.to_str().filter(|n| matches_scope(n, app)) {
+                    groups.insert(parent.join(n), entry.ino());
+                }
             }
         }
         Ok(groups)
@@ -310,6 +345,42 @@ impl Discovery {
         groups
     }
 
+    // A launcher can own helpers and the game itself. Reject unrelated roots,
+    // even if they happen to be in the same application unit.
+    fn launcher_group(&self, candidates: &[Candidate]) -> Option<(PathBuf, u64)> {
+        let alias = names::image(self.targets.launcher.as_ref()?)?;
+        let hit = candidates.first()?;
+        if candidates
+            .iter()
+            .any(|c| c.path != hit.path || c.inode != hit.inode)
+        {
+            return None;
+        }
+        let tasks = members(&hit.path)?;
+        let mut launcher = false;
+        for pid in &tasks {
+            let dir = PathBuf::from(format!("/proc/{pid}"));
+            if dir.metadata().ok()?.uid() != self.uid {
+                return None;
+            }
+            let (parent, started) = process_stat(&dir)?;
+            if tasks.contains(&parent) {
+                continue;
+            }
+            let root = candidates.iter().find(|c| c.pid == *pid)?;
+            if root.wine
+                || root.started != started
+                || names::image(&root.name).as_ref() != Some(&alias)
+                || !names::same_application(&root.name, &root.path)
+                || identity(&dir.join("exe")).ok()? != root.executable
+            {
+                return None;
+            }
+            launcher = true;
+        }
+        (launcher && same_group(&hit.path, hit.inode)).then(|| (hit.path.clone(), hit.inode))
+    }
+
     pub(super) fn find(&mut self) -> io::Result<(Groups, Source)> {
         // Once accepted, a group survives launcher/game restarts but not unit recreation.
         self.manual.retain(|path, inode| same_group(path, *inode));
@@ -322,19 +393,42 @@ impl Discovery {
                 return Ok((groups, Source::Steam));
             }
         }
-        if self.targets.names.is_empty() {
+        let hints = self
+            .suggestions
+            .as_ref()
+            .filter(|_| self.targets.launcher.is_some());
+        if self.targets.names.is_empty() && hints.is_none() {
             return Ok((Groups::new(), Source::Process));
         }
-        let candidates = self.scan(
-            |name| {
-                self.targets
-                    .names
-                    .iter()
-                    .any(|n| n.eq_ignore_ascii_case(name))
-            },
-            256,
+        let exact = |name: &str| {
+            self.targets
+                .names
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(name))
+        };
+        let native = |name: &str| {
+            !self.native_names.is_empty()
+                && names::image(name).is_some_and(|id| self.native_names.contains(&id))
+        };
+        let mut candidates = self.scan(
+            |name| exact(name) || native(name) || hints.is_some_and(|h| h.matches(name)),
+            MAX_HITS + 1,
         )?;
-        Ok((self.dedicated(&candidates), Source::Process))
+        if candidates.len() > MAX_HITS {
+            return Ok((Groups::new(), Source::Process));
+        }
+        let launcher = self.launcher_group(&candidates);
+        // Only native applications may use normalized names. Require independent
+        // agreement from the unit and still verify every member in dedicated().
+        candidates.retain(|c| {
+            exact(&c.name)
+                || (!c.wine && native(&c.name) && names::same_application(&c.name, &c.path))
+        });
+        let mut groups = self.dedicated(&candidates);
+        if groups.is_empty() {
+            groups.extend(launcher);
+        }
+        Ok((groups, Source::Process))
     }
 
     pub(super) fn invalidate(&mut self) {
@@ -373,6 +467,21 @@ impl Discovery {
         })
     }
 
+    pub(super) fn suggest(&mut self) -> Result<Event, &'static str> {
+        self.invalidate();
+        if !self.targets.manual {
+            return Err("当前会话无法选择应用分组。");
+        }
+        let Some(hints) = &self.suggestions else {
+            return self.selection(Vec::new());
+        };
+        let mut hits = self
+            .scan(|name| hints.matches(name), MAX_HITS + 1)
+            .map_err(|_| "无法读取用户进程。")?;
+        hits.sort_by_cached_key(|hit| (hints.rank(&hit.name, &hit.path), hit.pid));
+        self.selection(hits)
+    }
+
     pub(super) fn inspect(&mut self, query: &str) -> Result<Event, &'static str> {
         self.invalidate();
         let query = query.trim();
@@ -383,22 +492,30 @@ impl Discovery {
             self.candidate(pid, &|_| true).into_iter().collect()
         } else {
             let query = query.to_lowercase();
-            self.scan(|name| name.to_lowercase().contains(&query), 256)
+            self.scan(|name| name.to_lowercase().contains(&query), MAX_HITS + 1)
                 .map_err(|_| "无法读取用户进程。")?
         };
+        self.selection(hits)
+    }
+
+    fn selection(&mut self, hits: Vec<Candidate>) -> Result<Event, &'static str> {
+        if hits.len() > MAX_HITS {
+            return Err(TOO_MANY);
+        }
         self.revision += 1;
         let mut groups = Vec::new();
         let mut preview = Vec::new();
         let mut seen = BTreeSet::new();
         for hit in hits {
-            if seen.insert(hit.path.clone())
+            if !seen.contains(&hit.path)
                 && let Some(group) = self.group_preview(&hit, groups.len() + 1)
             {
+                if groups.len() == MAX_RESULTS {
+                    return Err(TOO_MANY);
+                }
+                seen.insert(hit.path.clone());
                 groups.push(group);
                 preview.push(hit);
-                if groups.len() == MAX_RESULTS {
-                    break;
-                }
             }
         }
         let selection = Event::Selection(Selection {
@@ -406,8 +523,7 @@ impl Discovery {
             groups,
         });
         // An oversized search must not break the active lease.
-        protocol::send(io::sink(), &selection)
-            .map_err(|_| "匹配结果过多，请输入更具体的进程名或 PID。")?;
+        protocol::send(io::sink(), &selection).map_err(|_| TOO_MANY)?;
         self.preview = preview;
         Ok(selection)
     }

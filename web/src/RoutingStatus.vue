@@ -1,12 +1,11 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { ChevronDown, Globe, Layers3, Search, TriangleAlert } from 'lucide-vue-next'
-import { activity, gameRouting } from './state'
+import { activity, gameRouting, unitPreview } from './state'
 
 const routing = computed(() => activity.value?.routing)
 const units = computed(() => routing.value?.state === 'bound' ? routing.value.units ?? [] : [])
-// Keep the exact unit available without making instance IDs dominate the card.
-const preview = computed(() => units.value[0]?.replaceAll('\\x2d', '-').replace(/@[0-9a-f]{12,}\./i, '@….'))
+const preview = computed(() => units.value[0] && unitPreview(units.value[0]))
 const icon = computed(() => {
   if (!routing.value) return Globe
   return { bound: Layers3, waiting: Search, unsupported: TriangleAlert }[routing.value.state]

@@ -205,7 +205,8 @@ impl EngineRun {
             .and_then(|s| s.routing.as_ref())
             .ok_or("当前会话无法选择应用分组。")?;
         match request {
-            Request::Inspect { .. } | Request::Bind { .. } if status.state == State::Waiting => {}
+            Request::Suggest | Request::Inspect { .. } | Request::Bind { .. }
+                if status.state == State::Waiting => {}
             Request::Auto if status.source == Some(Source::Manual) => {}
             _ => return Err("分流状态已变化，请刷新后重试。"),
         }
@@ -498,6 +499,7 @@ mod tests {
             query: "sample".into(),
         };
         assert!(run.group_command(id, inspect()).is_err());
+        assert!(run.group_command(id, Request::Suggest).is_err());
         guard.mark_ready(true, None, false);
         assert!(run.group_command(id, inspect()).is_err());
         run.slot.lock().unwrap().active.as_mut().unwrap().routing = Some(Routing {
@@ -510,11 +512,14 @@ mod tests {
         assert!(run.group_command(id + 1, inspect()).is_err());
         assert!(run.group_command(id, Request::Stop).is_err());
         assert!(run.group_command(id, Request::Auto).is_err());
+        let _suggestion = run.group_command(id, Request::Suggest).unwrap();
+        drop(guard.commands.try_recv().unwrap());
         let _pending = run.group_command(id, inspect()).unwrap();
         assert!(run.group_command(id, inspect()).is_err());
         drop(guard.commands.try_recv().unwrap());
         run.stop(id);
         assert!(run.group_command(id, inspect()).is_err());
+        assert!(run.group_command(id, Request::Suggest).is_err());
         drop(guard);
         assert!(run.activity().is_none());
     }
