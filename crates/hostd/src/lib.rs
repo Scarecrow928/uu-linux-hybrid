@@ -45,29 +45,34 @@ impl HostLink {
         format!("uuin{pid:x}")
     }
 
+    fn check_subnet() -> io::Result<()> {
+        // "match" finds covering routes only. Also reject host addresses
+        // and narrower routes inside the link subnet before writing a lease.
+        for (table, selector) in [("main", "match"), ("all", "root")] {
+            let output = Command::new("/usr/sbin/ip")
+                .args([
+                    "-j",
+                    "-4",
+                    "route",
+                    "show",
+                    "table",
+                    table,
+                    selector,
+                    "198.18.0.0/30",
+                ])
+                .output()?;
+            if !output.status.success() {
+                return Err(io::Error::other("无法确认宿主机接入网段是否可用"));
+            }
+            let routes: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout)?;
+            if routes.iter().any(|route| route["dst"] != "default") {
+                return Err(io::Error::other("宿主机接入的链路网段已被占用"));
+            }
+        }
+        Ok(())
+    }
+
     fn attach(pid: u32, id: u32, namespace: &fs::File) -> io::Result<Self> {
-        let routes = Command::new("/usr/sbin/ip")
-            .args([
-                "-j",
-                "route",
-                "show",
-                "table",
-                "main",
-                "match",
-                "198.18.0.0/30",
-            ])
-            .output()?;
-        if !routes.status.success() {
-            return Err(io::Error::other("无法确认宿主机接入网段是否可用"));
-        }
-        let routes: Vec<serde_json::Value> =
-            serde_json::from_slice(&routes.stdout).map_err(io::Error::other)?;
-        if routes
-            .iter()
-            .any(|route| route.get("dst").and_then(serde_json::Value::as_str) != Some("default"))
-        {
-            return Err(io::Error::other("宿主机接入的链路网段已被占用"));
-        }
         let name = Self::name(pid);
         let target = format!("/proc/{}/fd/{}", std::process::id(), namespace.as_raw_fd());
         ip(&[
@@ -520,6 +525,7 @@ pub fn lease(
         Some(lock)
     };
     install_stop_handlers()?;
+    HostLink::check_subnet()?;
     let id = routes::lease_id()?;
     let named = format!("/sys/class/net/{}", HostLink::name(pid));
     // sysfs can reflect a different network namespace in the isolated test.

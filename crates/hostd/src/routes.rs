@@ -221,7 +221,7 @@ impl Routes {
                     .add(&name, addresses)
             }),
         )?;
-        routes.apply(&routes.rules(bypass, proxy.port, &resolvers))?;
+        routes.apply(&routes.rules(proxy.port, &resolvers))?;
         Ok((routes, proxy))
     }
 
@@ -262,7 +262,7 @@ impl Routes {
         Ok(())
     }
 
-    fn rules(&self, bypass: u32, port: u16, resolvers: &[IpAddr]) -> String {
+    fn rules(&self, port: u16, resolvers: &[IpAddr]) -> String {
         let table = &self.firewall;
         let uid = self.uid;
         let mark = self.mark();
@@ -289,7 +289,7 @@ impl Routes {
         // reusing an existing UDP socket falls back to its original resolver immediately.
         for resolver in resolvers {
             let family = if resolver.is_ipv4() { "ip" } else { "ip6" };
-            writeln!(&mut config, "  meta skuid {uid} meta mark != {bypass} {family} daddr {resolver} udp dport 53 ct zone set {zone}").unwrap();
+            writeln!(&mut config, "  meta skuid {uid} meta mark 0 {family} daddr {resolver} udp dport 53 ct zone set {zone}").unwrap();
         }
         for address in ["127.0.0.1", "::1"] {
             let family = if address.contains(':') { "ip6" } else { "ip" };
@@ -304,7 +304,7 @@ impl Routes {
         for resolver in resolvers {
             let family = if resolver.is_ipv4() { "ip" } else { "ip6" };
             for protocol in ["udp", "tcp"] {
-                writeln!(&mut config, "  meta skuid {uid} meta mark != {bypass} {family} daddr {resolver} {protocol} dport 53 redirect to :{port}").unwrap();
+                writeln!(&mut config, "  meta skuid {uid} meta mark 0 {family} daddr {resolver} {protocol} dport 53 redirect to :{port}").unwrap();
             }
         }
         config.push_str(" }\n}\n");

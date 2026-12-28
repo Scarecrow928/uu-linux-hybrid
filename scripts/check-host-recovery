@@ -47,11 +47,7 @@ def paths(udp, connected, dns, expected):
         raise RuntimeError(f"预期 {expected}，实际 DNS {answer}，UDP、已连接 UDP、TCP、无关地址 {actual}")
 
 
-def reserved_marks(binary):
-    # No candidate can coexist with this mark range. Refuse before
-    # recording a lease or attempting to change any routing state.
-    selector = ["pref", "17000", "fwmark", "0x55000000/0xff000000", "table", "123"]
-    fixture["ip"]("rule", "add", *selector)
+def reject_open(binary, reason):
     runtime.mkdir(mode=0o700)
     with process("unshare", "-n", "cat") as worker:
         worker.stdin.write(b"ready\n")
@@ -59,10 +55,25 @@ def reserved_marks(binary):
         client, server = socket.socketpair()
         with client, server:
             client.sendall(json.dumps({"type": "open", "pid": worker.pid}).encode() + b"\n")
+            client.shutdown(socket.SHUT_WR)
             result = sp.run([binary, "serve"], stdin=server, stdout=server, stderr=sp.PIPE, timeout=3)
-            if result.returncode <= 0 or "空闲的网络标记" not in result.stderr.decode() or any(runtime.iterdir()):
-                raise RuntimeError("网络标记冲突时未按预期拒绝接入")
+            if result.returncode <= 0 or reason not in result.stderr.decode() or any(runtime.iterdir()):
+                raise RuntimeError(f"未在写入租约前拒绝接入，预期 {reason}")
     runtime.rmdir()
+
+
+def reserved_subnet(binary):
+    # A /32 inside the veth subnet wins over its connected /30.
+    route = ["198.18.0.2/32", "dev", "lo"]
+    fixture["ip"]("route", "add", *route)
+    reject_open(binary, "网段已被占用")
+    fixture["ip"]("route", "del", *route)
+
+
+def reserved_marks(binary):
+    selector = ["pref", "17000", "fwmark", "0x55000000/0xff000000", "table", "123"]
+    fixture["ip"]("rule", "add", *selector)
+    reject_open(binary, "空闲的网络标记")
     fixture["ip"]("rule", "del", *selector)
 
 
@@ -93,6 +104,12 @@ def crash(binary):
         if json.loads(stream.readline())["type"] != "host_ready":
             raise RuntimeError("未能激活 DNS 分流")
         paths(udp, connected, dns, "game")
+        with socket.socket(type=socket.SOCK_DGRAM) as marked:
+            marked.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, 123)
+            marked.settimeout(2)
+            marked.sendto(query, ("192.0.2.2", 53))
+            if socket.inet_ntoa(marked.recv(512)[-4:]) != OTHER[0]:
+                raise RuntimeError("已有路由标记的 DNS 请求不应被分流")
         for fd in Path(f"/proc/{daemon.pid}/fdinfo").iterdir():
             if int(fd.name) > 2:
                 flags = int(fd.read_text().split("flags:", 1)[1].split()[0], 8)
@@ -133,11 +150,11 @@ def check(binary):
     os.environ["RUNTIME_DIRECTORY"] = str(runtime)
     with fixture["direct_exit"]():
         before = fixture["network_state"]()
-        for test in (reserved_marks, collision, crash):
+        for test in (reserved_subnet, reserved_marks, collision, crash):
             test(binary)
             if runtime.exists() or fixture["network_state"]() != before:
                 raise RuntimeError("租约或网络配置未完全回收")
-    print("已验证 hostd 标记冲突、激活失败、同名表保护、强杀后 DNS、UDP 和 TCP 新连接恢复直连及下次接入回收租约。")
+    print("已验证 hostd 网段和标记冲突、已标记 DNS 直连、激活失败、同名表保护、强杀后 DNS、UDP 和 TCP 新连接恢复直连及下次接入回收租约。")
 
 
 if __name__ == "__main__":
