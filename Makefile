@@ -25,7 +25,7 @@ check-layout:
 	@if test "$(abspath $(PREFIX))" = /usr/local; then \
 		for path in /usr/local/lib/uu-linux-hybrid/hostd.state /etc/systemd/system/$(socket) /etc/systemd/system/$(service); do \
 			if test -e "$(DESTDIR)$$path" || test -L "$(DESTDIR)$$path"; then \
-				echo "检测到 $$path。请先卸载容器版 hostd 或检查自定义单元，详见 docs/container.md「切换安装方式」。" >&2; exit 1; \
+				echo "检测到 $$path。请先核对已有 hostd 的归属，旧版清理见 compose/README.md。" >&2; exit 1; \
 			fi; \
 		done; \
 	fi

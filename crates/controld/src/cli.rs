@@ -8,6 +8,28 @@ type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub fn run(command: &OsStr, mut args: impl Iterator<Item = OsString>) -> Result {
     match (command.to_str(), args.next(), args.next()) {
+        (Some("--healthcheck"), None, None) => {
+            let cfg = crate::config::get()?;
+            let mut addr = cfg.listen;
+            if addr.ip().is_unspecified() {
+                addr.set_ip(if addr.is_ipv4() {
+                    std::net::Ipv4Addr::LOCALHOST.into()
+                } else {
+                    std::net::Ipv6Addr::LOCALHOST.into()
+                });
+            }
+            let response = std::process::Command::new("curl")
+                .args(["-q", "--noproxy", "*", "--max-time", "3"])
+                .args(["-sS", "-o", "/dev/null", "-w", "%{http_code}"])
+                .arg(format!("http://{addr}/healthz"))
+                .output()?;
+            // LAN mode does not expose /healthz and requires authentication.
+            let expected = if cfg.lan_test { b"401" } else { b"204" };
+            if !response.status.success() || response.stdout != expected {
+                return Err("控制端健康检查未通过".into());
+            }
+            Ok(())
+        }
         (Some("--preview-purge" | "--purge"), None, None) => {
             Ok(crate::purge::run(command == "--purge")?)
         }

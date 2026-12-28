@@ -1,14 +1,12 @@
 # 手动构建安装
 
-构建命令从源码仓库根目录执行。原生包和容器共用宿主机网络服务，请选一种方式管理。宿主机网络授权的作用和范围见[辅助服务说明](container.md#安装和卸载的范围)。已有授权时无需重复安装。容器安装器会将调用 sudo 的用户加入 `uu-linux-hybrid` 组。原生安装用下文的 helper 授权。首次加入后请注销所有会话并重新登录。
-
-如果已经装过容器版 hostd，先看[切换安装方式](container.md#切换安装方式)。两种安装已经冲突时，先用包管理器移除原生包。
+在仓库根目录执行构建。镜像自带两个服务，原生安装由 systemd 管理。两种方式不要同时启用。
 
 原生构建自动读取当前 Git 提交。镜像构建通过 `UU_BUILD_COMMIT` 传入完整提交号。源码包没有 Git 信息时显示「未知」，不影响使用。构建时间默认取编译时刻，支持 `SOURCE_DATE_EPOCH`。
 
 ## 只构建镜像
 
-准备[容器依赖](container.md#安装前)。构建工具运行在镜像内。用普通用户执行以下命令，导出到独立目录，避免覆盖源码。
+准备 Podman 和 podman-compose。构建工具运行在镜像内。用普通用户执行以下命令，导出到独立目录，避免覆盖源码。
 
 ```sh
 export UU_CONTAINER_IMAGE=localhost/uu-linux-hybrid:local
@@ -20,27 +18,11 @@ podman cp "$cid":/opt/uu-linux-hybrid/. . &&
 podman rm "$cid"
 ```
 
-宿主机需要与镜像内程序兼容的 glibc 和 libgcc。安装前脚本会以普通用户执行 hostd 的版本检查。如果无法运行，可选择下方原生安装。
-
-```sh
-podman run --rm "$UU_CONTAINER_IMAGE" helper export | bash -s -- install
-```
-
-卸载时沿用相同镜像，将末尾的 `install` 改为 `uninstall`。
-
-重新登录后，回到仓库根目录执行以下命令。
-
-```sh
-cd .uu-linux-hybrid/install
-export UU_CONTAINER_IMAGE=localhost/uu-linux-hybrid:local
-podman-compose up -d
-```
-
-后续重建时沿用相同的镜像变量。更新本项目时重新构建镜像，再用相同数据目录执行 `podman-compose up -d --force-recreate`。网页中的「下载 / 更新客户端」只更新网易组件。
+Podman 的 root 和普通用户各有一套镜像库。用 `podman save "$UU_CONTAINER_IMAGE" | sudo podman load` 复制同一构建，再按[容器部署](../compose/README.md)准备目录，在复制的 `.env` 中设置 `UU_CONTAINER_IMAGE=localhost/uu-linux-hybrid:local`。本地更新时重新构建并复制镜像，跳过拉取步骤。
 
 ## 原生安装
 
-在 x86_64 Linux 上准备 GNU Make、Rust、Node.js 24、npm、C 编译工具、Perl 和 `i686-w64-mingw32-gcc`。Vite 在构建时打包网页，Rust 嵌入静态资源和 Wine 加载器。运行时需要支持 32 位 Windows 程序的 Wine、与 Wine 匹配的 libpcap、curl、7z、timeout、带 legacy provider 的 OpenSSL、iproute2、nftables、dig、slirp4netns、TUN 和用户、网络、挂载命名空间。Arch 官方 Wine 使用纯 WoW64，安装 x86_64 的 libpcap 即可。Debian 13 的传统 Wine 需要启用 i386 并安装 `wine32:i386` 和 `libpcap0.8t64:i386`。系统可以同时安装 wine64。程序自行设置独立的 Wine 前缀，由 Wine 选择架构。
+在 x86_64 Linux 上准备 GNU Make、Rust、Node.js 24、npm、C 编译工具、Perl、`i686-w64-mingw32-gcc` 和 `libnftables.so.1`（Debian 安装 `libnftables1`，Arch 安装 `nftables`）。Vite 在构建时打包网页，Rust 嵌入静态资源和 Wine 加载器。运行时需要支持 32 位 Windows 程序的 Wine、与 Wine 匹配的 libpcap、curl、7z、timeout、带 legacy provider 的 OpenSSL、iproute2、支持 `owner` 的 nftables 和内核、dig、slirp4netns、TUN 和用户、网络、挂载命名空间。Arch 官方 Wine 使用纯 WoW64，安装 x86_64 的 libpcap 即可。Debian 13 的传统 Wine 需要启用 i386 并安装 `wine32:i386` 和 `libpcap0.8t64:i386`。系统可以同时安装 wine64。程序自行设置独立的 Wine 前缀，由 Wine 选择架构。
 
 ### 构建并复制文件
 
@@ -52,7 +34,7 @@ make build
 sudo make install
 ```
 
-只需要宿主程序时，改用 `make build-host` 和 `sudo make install-host`。仅需 Rust 工具链、链接器及 Make。Rootless Podman 的用户中继随容器安装器部署，原生控制端直连系统套接字。
+只需要宿主程序时，改用 `make build-host` 和 `sudo make install-host`。需 Rust 工具链、链接器、Make 和 `libnftables.so.1`。
 
 ### 授权与启动
 
@@ -65,7 +47,7 @@ systemctl --user daemon-reload
 uu-linux-hybrid-helper install
 ```
 
-[原生 helper](../packaging/native-helper) 需要 Bash、sudo、shadow、util-linux 和 systemd。请用运行 Steam 的普通用户执行。它会列出需要执行的命令，输入 y 后才按需调用 sudo。已经配置好的项目会跳过，失败后可以直接重试。
+[原生 helper](../packaging/native-helper) 需要 Bash、sudo、shadow、util-linux 和 systemd。以需要授权的普通用户运行，确认后按需调用 sudo。已经配置好的项目会跳过，失败后可以直接重试。
 
 用户服务由软件包的 `default.target.wants` 链接拉起，`ConditionGroup` 只允许授权组成员启动。无需单独 enable。首次加入 `uu-linux-hybrid` 组后，注销全部会话并重新登录，控制端将自动启动。运行 `uu-linux-hybrid-helper status` 查看账号授权、用户管理器的实际组权限和两个单元的状态。如果启用了 linger，用户管理器可能一直未重启，可保存工作后重启电脑。
 
@@ -91,7 +73,7 @@ systemctl --user daemon-reload
 
 ## Arch Linux 本地包
 
-两个包二选一。`uu-linux-hybrid` 从源码构建，`uu-linux-hybrid-bin` 使用预编译程序。AUR 的发布步骤见[原生发布](release.md)。已有容器安装的 hostd 时，先停止加速并按[容器卸载说明](container.md#安装和卸载的范围)移除旧服务，避免 /etc 下的同名单元覆盖包内配置。
+两个包二选一。`uu-linux-hybrid` 从源码构建，`uu-linux-hybrid-bin` 使用预编译程序。AUR 的发布步骤见[原生发布](release.md)。
 
 在只含一个版本的构建目录运行以下命令。源码包的文件名去掉 `-bin`。Release 中的 Arch 归档供 AUR 打包，不能直接交给 pacman。
 
@@ -108,7 +90,7 @@ uu-linux-hybrid-helper install
 
 ## Debian 13
 
-支持 amd64，安装前启用 i386 并更新 APT 索引，见 [README](../README.md#原生软件包)。包依赖系统 Wine、wine32 和 i386 libpcap。不要和容器版独立安装的 hostd 混用。安装不会自动授权，用普通用户运行 `uu-linux-hybrid-helper install`，按提示注销再登录。
+支持 amd64，安装前启用 i386 并更新 APT 索引，见 [README](../README.md#原生软件包)。包依赖系统 Wine、wine32 和 i386 libpcap。安装不会自动授权，用普通用户运行 `uu-linux-hybrid-helper install`，按提示注销再登录。
 
 升级前停止加速，执行 `systemctl --user stop uu-linux-hybrid.service`，用 `sudo apt install ./新版文件名.deb` 安装，再运行 `uu-linux-hybrid-helper install`。本地安装不添加软件源。
 

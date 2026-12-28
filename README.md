@@ -6,9 +6,6 @@
 - [为什么叫 hybrid](#%E4%B8%BA%E4%BB%80%E4%B9%88%E5%8F%AB-hybrid)
 - [安装](#%E5%AE%89%E8%A3%85)
   - [容器](#%E5%AE%B9%E5%99%A8)
-    - [Step 1. 拉取镜像](#step-1-%E6%8B%89%E5%8F%96%E9%95%9C%E5%83%8F)
-    - [Step 2. 安装辅助服务 `uu-linux-hybrid-hostd`](#step-2-%E5%AE%89%E8%A3%85%E8%BE%85%E5%8A%A9%E6%9C%8D%E5%8A%A1-uu-linux-hybrid-hostd)
-    - [Step 3. 启动容器](#step-3-%E5%90%AF%E5%8A%A8%E5%AE%B9%E5%99%A8)
   - [原生软件包](#%E5%8E%9F%E7%94%9F%E8%BD%AF%E4%BB%B6%E5%8C%85)
     - [AUR](#aur)
     - [DEB](#deb)
@@ -36,174 +33,24 @@
 
 ## 为什么叫 hybrid
 
-项目采用混合架构，而非通过 Wine 或 VM 运行完整的 Windows 客户端。
+本项目采用混合架构，将 Windows 客户端的控制逻辑适配到 Linux，网络协议则复用网易官方的二进制库。
 
--   **Rust**：原生 Linux 控制端，负责账号、游戏列表、节点选择及会话管理。
+- **Web UI**（Vue）提供浏览器管理界面，支持 PC 和手机访问。
+- **controld**（Rust）负责账号登录、游戏列表、节点选择、组件更新和加速会话管理。
+- **hostd**（Rust）利用 Linux 原生的 cgroup、DNS 和策略路由识别并接管游戏流量。
+- **Wine** 在独立进程中加载官方 DLL，运行网易的加速协议。
 
--   **Vue**：轻量 Web UI，无需桌面环境。
-
--   **Wine**：在独立进程中运行官方加速引擎dll。
-
--   **Linux Network Helper**：负责宿主机网络接入、DNS 分流、路由管理及退出清理。
-
-
-![UU Linux Hybrid 架构图](docs/images/uu-linux-hybrid-arch.png)
+![UU Linux Hybrid 架构图](docs/images/uu-linux-hybrid-arch.svg)
 
 ## 安装
 
 ### 容器
 
-自带wine等运行依赖，减小发行版差异。以下以 Rootless Podman + podman-compose 为例。Docker用户查看[Docker 部署](docs/container.md#docker)。
-
-#### Step 1. 拉取镜像
-
-```bash
-podman pull ghcr.io/scarecrow928/uu-linux-hybrid:latest
-```
-也可用此命令更新镜像，本仓库只提供 `latest` 。
-
-#### Step 2. 安装辅助服务 `uu-linux-hybrid-hostd`
-
-辅助服务用于创建虚拟网卡和路由，由`systemd`管理。
-```bash
-podman run --rm ghcr.io/scarecrow928/uu-linux-hybrid:latest helper export | bash -s -- install
-
-```
-
-<details>
-<summary>卸载 uu-linux-hybrid-hostd</summary>
-
-先停止加速，执行 `podman compose down` 后再卸载。
-
-```bash
-podman run --rm ghcr.io/scarecrow928/uu-linux-hybrid:latest helper export | bash -s -- uninstall
-```
-
-</details>
-
-安装、卸载会先列出改动，请求用户授权 `[y/N]` 后才进行。要求sudo权限，以安装hostd路由服务和对应systemd单元文件。安装、卸载会分别将用户加入、移除 `uu-linux-hybrid` 组，首次加入需注销重登录生效。
-
-<details>
-<summary>具体装了哪些文件？</summary>
-
-```text
-/usr/local/libexec/uu-linux-hybrid-hostd
-/usr/local/lib/uu-linux-hybrid/hostd.state
-/usr/local/lib/sysusers.d/uu-linux-hybrid.conf
-/etc/systemd/system/uu-linux-hybrid-hostd.socket
-/etc/systemd/system/uu-linux-hybrid-hostd@.service
-~/.config/systemd/user/.uu-linux-hybrid-hostd-relay.state
-~/.config/systemd/user/uu-linux-hybrid-hostd-relay.socket
-~/.config/systemd/user/uu-linux-hybrid-hostd-relay.service
-```
-
-最后三个是 Rootless Podman 用的用户中继和安装清单。如果设置了 `XDG_CONFIG_HOME`，就用它代替 `~/.config`。
-
-[安装脚本](packaging/helper) · [权限和卸载说明](docs/container.md#安装和卸载的范围)
-
-</details>
-
-#### Step 3. 启动容器
-
-推荐以 compose 方式启动容器。
-
-```yaml
-x-podman:
-  in_pod: false
-
-services:
-  uu-linux-hybrid:
-    image: ${UU_CONTAINER_IMAGE:-ghcr.io/scarecrow928/uu-linux-hybrid:latest}
-    network_mode: host
-    pid: host
-    userns_mode: keep-id:uid=1000,gid=1000
-    cap_drop: [ALL]
-    security_opt:
-      - no-new-privileges:true
-      - unmask=/proc/sys
-    devices: [/dev/net/tun:/dev/net/tun]
-    environment:
-      UU_LISTEN: "127.0.0.1:${UU_CONTAINER_PORT:-8787}"
-      UU_HOST_RELAY_SOCKET: /run/uu-linux-hybrid-host/control.sock
-    volumes:
-      - ${UU_CONTAINER_DATA:-./data}:/var/lib/uu-linux-hybrid
-      - /etc/machine-id:/etc/machine-id:ro
-      - ${XDG_RUNTIME_DIR:?}/uu-linux-hybrid-host-relay:/run/uu-linux-hybrid-host:ro
-    healthcheck: { test: [CMD, uu-linux-hybrid-health] }
-    stop_grace_period: 30s
-```
-
-保存为 `compose.yaml`，在同一目录启动容器。
-
-```sh
-podman-compose up -d
-```
-
-| 配置项                 | 默认值                                   | 用途                                                                 |
-| ---------------------- | ---------------------------------------- | -------------------------------------------------------------------- |
-| `image`                | GHCR 的 `latest`                         | 用 `UU_CONTAINER_IMAGE` 指定其他镜像                                 |
-| `x-podman.in_pod`      | `false`                                  | 关闭自动建 Pod，避免与 keep-id 冲突                                  |
-| `network_mode` / `pid` | `host`                                   | 共享宿主网络和进程视图，方便 hostd 识别加速进程                      |
-| `userns_mode`          | `keep-id:uid=1000,gid=1000`              | 将当前用户映射到容器内的 1000，宿主 UID 不用改                       |
-| `cap_drop`             | `ALL`                                    | 移除容器的额外权限                                                   |
-| `security_opt`         | 禁止提权，开放 `/proc/sys`               | 供加速进程配置独立网络环境                                           |
-| `devices`              | `/dev/net/tun`                           | 创建 TUN 虚拟网卡                                                    |
-| `UU_LISTEN`            | `127.0.0.1:8787`                         | 管理面板地址，用 `UU_CONTAINER_PORT` 改端口                          |
-| `UU_HOST_RELAY_SOCKET` | `/run/uu-linux-hybrid-host/control.sock` | 通过用户中继联系 hostd                                               |
-| `volumes`              | `./data` 可写，机器 ID 和中继目录只读    | `UU_CONTAINER_DATA` 指定数据目录，内含组件、账号数据、最近游戏和缓存 |
-| `healthcheck`          | `uu-linux-hybrid-health`                 | 检查管理面板能否访问                                                 |
-| `stop_grace_period`    | `30s`                                    | 给退出和恢复网络留点时间                                             |
-
-<details>
-<summary>完整版 compose.full.yaml</summary>
-
-需要挂载配置文件、单独存放密钥或调整健康检查时，用 [完整版](compose.full.yaml)。保存后执行 `podman-compose -f compose.full.yaml up -d`。
-
-```yaml
-x-podman:
-  in_pod: false
-
-services:
-  uu-linux-hybrid:
-    image: ${UU_CONTAINER_IMAGE:-ghcr.io/scarecrow928/uu-linux-hybrid:latest}
-    network_mode: host
-    pid: host
-    userns_mode: keep-id:uid=1000,gid=1000
-    cap_drop: [ALL]
-    security_opt:
-      - no-new-privileges:true
-      - unmask=/proc/sys
-    devices: [/dev/net/tun:/dev/net/tun]
-    environment:
-      UU_LISTEN: "127.0.0.1:${UU_CONTAINER_PORT:-8787}"
-      UU_HOST_RELAY_SOCKET: /run/uu-linux-hybrid-host/control.sock
-      # 独立密钥需同时启用下方同名挂载。
-      # UU_CREDENTIAL_KEY_PATH: /run/secrets/uu-linux-hybrid-key
-      # UU_WEB_PASSWORD_FILE: /etc/uu-linux-hybrid/admin-password
-      # UU_WINE: /usr/bin/wine
-      # UU_WINESERVER: /usr/bin/wineserver
-      UU_HOST_INGRESS: "${UU_CONTAINER_HOST_INGRESS:-1}"
-    volumes:
-      - ${UU_CONTAINER_CONFIG:-./config}:/etc/uu-linux-hybrid:ro
-      # - ${UU_CONTAINER_KEY:?}:/run/secrets/uu-linux-hybrid-key:ro
-      - ${UU_CONTAINER_DATA:-./data}:/var/lib/uu-linux-hybrid
-      - /etc/machine-id:/etc/machine-id:ro
-      - ${XDG_RUNTIME_DIR:?}/uu-linux-hybrid-host-relay:/run/uu-linux-hybrid-host:ro
-    healthcheck:
-      test: [CMD, uu-linux-hybrid-health]
-      interval: 15s
-      timeout: 3s
-      retries: 3
-    stop_grace_period: 30s
-```
-
-[配置说明、更新和数据迁移](docs/container.md)
-
-</details>
+支持 Docker 和 Podman： [容器说明](compose/)。
 
 ### 原生软件包
 
-提供arch和deb系列的原生软件包。此方法可同步更新hostd服务。装过容器版？先看[切换安装方式](docs/container.md#切换安装方式)。
+提供arch和deb系列的原生软件包。此方法可同步更新hostd服务。从容器版切换过来，先[停掉容器](compose/README.md#更新和卸载)。
 
 #### AUR
 
@@ -233,7 +80,7 @@ sudo apt install ./uu-linux-hybrid_*_amd64.deb
 
 #### 启停
 
-容器安装时，helper的install/uninstall 脚本会帮助启停容器外的`hostd`服务。
+容器版的两个服务都由 [Compose](compose/) 管理，无需运行下面的 helper。
 
 原生包安装后，服务默认未启动，需要对当前用户授权、启用登录自启动，脚本会事先`[y/N]`确认：
 
@@ -271,7 +118,7 @@ uu-linux-hybrid-helper purge
 
 ### Build
 
-默认安装到 `/usr/local`。如果已经用容器装过 hostd，先按上面的步骤卸载，避免两套服务冲突。
+默认安装到 `/usr/local`。如果用旧版容器在宿主机上装过 hostd，先按[旧版迁移说明](compose/README.md)清理，避免两套服务冲突。
 
 ```bash
 git clone https://github.com/Scarecrow928/uu-linux-hybrid.git
@@ -280,8 +127,6 @@ npm --prefix web ci
 make build
 sudo make install
 ```
-
-提交前检查（可选）：`git config core.hooksPath .githooks`；手动更新运行 `npx markdown-toc -i README.md --bullets=-`。
 
 ### Run
 

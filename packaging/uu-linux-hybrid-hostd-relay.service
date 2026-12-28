@@ -1,9 +1,0 @@
-[Unit]
-Description=uu-linux-hybrid user relay to the host network helper
-Requires=uu-linux-hybrid-hostd-relay.socket
-After=uu-linux-hybrid-hostd-relay.socket
-
-[Service]
-ExecStart=/usr/lib/systemd/systemd-socket-proxyd --exit-idle-time=30s /run/uu-linux-hybrid-host/control.sock
-NoNewPrivileges=yes
-RestrictAddressFamilies=AF_UNIX

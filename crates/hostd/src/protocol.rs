@@ -126,6 +126,9 @@ pub enum Request {
         pid: u32,
     },
     Activate(Targets),
+    CheckMapping {
+        address: std::net::Ipv4Addr,
+    },
     Suggest,
     Inspect {
         query: String,
@@ -198,6 +201,7 @@ pub enum Event {
     Pong,
     LinkReady,
     HostReady,
+    Mapping { mapped: bool },
     HostStopped,
     Routing(Routing),
     Traffic(Traffic),

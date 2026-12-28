@@ -1,0 +1,34 @@
+# 用 root 运行，只启动宿主网络服务。
+x-podman:
+  in_pod: false
+
+services:
+  hostd:
+    image: ${UU_CONTAINER_IMAGE:-ghcr.io/scarecrow928/uu-linux-hybrid:latest}
+    entrypoint: [/usr/local/libexec/uu-linux-hybrid-hostd]
+    # 只接受指定 UID 的连接，套接字的属组为指定 GID
+    command: [listen, "${UU_CONTAINER_UID:?请设置桌面用户 UID}"]
+    user: "0:${UU_CONTAINER_GID:?请设置桌面用户 GID}"
+    userns_mode: host
+    network_mode: host  # 管理宿主机路由
+    pid: host           # 核对进程身份，读取宿主机 DNS 配置
+    cgroup: host        # 按宿主机的进程组分流
+    read_only: true     # 根文件系统只读，写入范围由下方挂载决定
+    cap_drop: [ALL]
+    cap_add:
+      - NET_ADMIN   # 管理虚拟网卡、路由和防火墙规则
+      - SYS_PTRACE  # 读取其他用户的进程信息，也允许跟踪宿主机进程
+    security_opt:
+      - no-new-privileges:true  # 禁止执行新程序时提权
+      - apparmor=unconfined    # 允许 hostd 检查工作进程的网络环境
+    volumes:
+      # 共享控制套接字，保存异常退出后恢复网络所需的状态
+      - /run/uu-linux-hybrid-listener:/run/uu-linux-hybrid-listener
+      # 挂载覆盖所有网卡的 IPv4 设置，hostd 只修改新建虚拟网卡的 rp_filter
+      - /proc/sys/net/ipv4/conf:/run/uu-linux-hybrid-netconf
+    healthcheck:
+      test: [CMD, test, -S, /run/uu-linux-hybrid-listener/control.sock]
+      interval: 10s
+      start_period: 5s
+      start_interval: 1s
+    stop_grace_period: 15s

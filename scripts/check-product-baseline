@@ -60,6 +60,10 @@ def check(binary, root, *, broken=False, updating=False, lan=False, protected=Fa
         password.write_text("local-test-password")
         password.chmod(0o600)
         env.update(UU_LAN_TEST="1" if lan else "0", UU_WEB_PASSWORD_FILE=str(password))
+    if lan:
+        del env["UU_LAN_TEST"]
+        with (config / "config.toml").open("a") as toml:
+            toml.write("lan_test = true\n")
     marker = root / "download-started"
     if updating:
         # Stand in for curl before the first installer network request.
@@ -86,6 +90,8 @@ def check(binary, root, *, broken=False, updating=False, lan=False, protected=Fa
                     time.sleep(0.05)
                 else:
                     break
+            if not updating:
+                subprocess.run([binary, "--healthcheck"], cwd=config, env=env, timeout=5, check=True)
             if not lan:
                 request(port, "/healthz", 204, api_header=False)
             if protected:

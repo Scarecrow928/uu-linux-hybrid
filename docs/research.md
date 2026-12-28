@@ -43,7 +43,7 @@
 | 同时覆盖 A、B 的 /24 | 经 TUN | 经 TUN | 经 TUN |
 | 仅覆盖 A 的 /32 | 经 TUN | 经 TUN | 直连 |
 
-两次无关地址均直连。仅启用 DNS 分流时，hostd 只为命中的 IPv4 地址添加 /32 路由。匹配服务直接下发的 IP 可能缺少出站路由，即便收到了对端来包。此实验未经过公网 NAT 或真实 UU 节点。
+两次无关地址均直连。当时只启用 DNS 分流，hostd 仅为命中的 IPv4 地址添加 /32 路由。匹配服务直接下发的 IP 可能缺少出站路由，即便收到了对端来包。此实验未经过公网 NAT 或真实 UU 节点。
 
 **Linux 分流对照。** 在独立网络命名空间内设置两个模拟出口。对指定 cgroup v2 的 UDP 套接字用 nftables 在 output 路由链打标，再按标记选择路由表。规则生效前已创建的套接字向两个测试 IP 发包，启用后均切换出口，撤销后恢复直连。同 UID 另一 scope 访问相同目标仍直连。该对照独立于 hostd。
 
@@ -144,6 +144,87 @@ Arch 测试包 `20261227.1-1` 在「绑定应用」中为 Minecraft Java 版推�
 **会话与多实例回归。** Kali 使用临时 Arch 包 `20261221.3-1` 解出的控制端，按[双出口夹具](verification.md#steam-游戏分流)验证同一 AppID 的多组同时分流、原生进程识别、手动多选与过期预览。自动识别跳过共享组。模拟启动器的用户服务经手动绑定后，新启动的游戏使用游戏出口。通过游戏 PID 重新选中整组后，游戏退出并再次启动不重置计数，同名新服务保持直连。启动和运行阶段分别发送不完整的消息后结束工作进程，均能回收网络。夹具复用 hostd 的租约代码，未启动系统服务。
 
 **Wine 套接字归属。** 在同一隔离网络用 Wine 11 和自行编译的 32 位、64 位 UDP 程序对照。程序和 wineserver 位于同一独立 scope 时，按进程名绑定前、绑定后、停止后，原套接字依次走直连、游戏、直连出口。预先在组外启动 wineserver 时，两种程序均保持等待和直连。因此 [自动进程匹配](project.md#游戏分流)不追踪组外的 wineserver。这组结果未覆盖实际启动器、Proton 对局或真实加速节点。
+
+### 双容器的宿主接入与异常回滚
+
+**实验范围。** 在断网 QEMU 中运行 Linux 7.3.7、cgroup v2、Docker Engine 28.5.2、Compose 2.40.3、nftables 1.1.7。一个 rootful Compose 项目启动两个容器。用 `219c9c3` 的 `hostd serve` 和 `controld --host-link-peer` 验证真实网络操作。临时监听器模拟 systemd 接收连接并在子进程退出后执行 `hostd cleanup`，测试客户端驱动会话。另启动完整控制端，网页自检的 hostd 项通过。未验证完整镜像、Wine、真实节点及桌面安全策略。后续独立监听器和双容器实测见下文。
+
+#### 权限与通信
+
+两端共用宿主网络、PID 和用户命名空间，根文件系统只读，启用 `no-new-privileges`，先移除全部 capabilities。控制端放宽 seccomp 和系统路径保护，使用普通用户和可读写的 `/dev/net/tun`。以下是通过测试的组合，未证明是所有机器的最小权限。
+
+| 实验条件 | 观察结果 |
+| --- | --- |
+| hostd 以 root 运行，只加 `NET_ADMIN` | ping 通过，接入隔离工作进程时返回 EACCES。再加 `SYS_PTRACE` 后通过，未加 `SYS_ADMIN` 或 `privileged`。共享宿主 PID 时，`SYS_PTRACE` 也扩大了对其他进程的访问权限 |
+| hostd 使用私有 cgroup 命名空间 | DNS 可用，游戏分流为 `unsupported`。切换 `cgroup: host` 后，模拟的嵌套 Steam scope 和 Minecraft 启动器 service 均可命中，UDP 经 veth、TUN 收到回包 |
+| Docker 默认保护 `/proc/sys` | 初期实验无法设置新 veth 的 `rp_filter`。[当前 hostd](../crates/hostd/src/routes.rs)保留保护，仅把 `/proc/sys/net/ipv4/conf` 另挂到 `/run/uu-linux-hybrid-netconf` |
+| 只读挂载宿主 `/etc/resolv.conf`，使用模拟的 `127.0.0.53` | 测试域名平时返回 `127.0.0.2`，加速时返回 `198.51.100.17`。两者用于区分原解析器和模拟引擎 |
+
+Podman 5.8.10 和 podman-compose 1.6.0 的 dry-run 未将 `cgroup: host` 转为 `--cgroupns=host`。显式传递 `--podman-run-args=--cgroupns=host` 后，实测监听器与宿主 PID 1 的 cgroup 命名空间一致。
+
+#### 强制退出与恢复
+
+每次先确认 DNS 映射和游戏 UDP 回包，再检查 DNS、两张 nft 表、两条策略规则、veth 和租约。分别终止会话进程与整个容器，才能区分监听器代为清理和内核自动回收。
+
+| 操作 | 结果 |
+| --- | --- |
+| 正常停止，或分别强杀控制端容器、隔离工作进程、`hostd serve` 子进程 | 监听器仍在，网络资源和租约均清理，原解析器恢复 |
+| 强杀整个 hostd 容器 | 工作进程退出后 veth 消失，两张 nft 表和两条策略规则仍在，DNS 超时。只重启监听器仍超时。用保留的租约执行清理后恢复 |
+| 用常驻的 libnftables 上下文为两张表加 `flags owner`，再强杀整个容器 | 内核撤销两张表，新建和复用的 UDP 套接字均恢复原 DNS。优先级 15999 和 16000 的策略规则仍在 |
+| 同上，先用 SIGSTOP 暂停客户端和工作进程，保留 veth | 普通游戏目标恢复直连，但原 DNS 目标的 `/32` 仍被 15999 的 UID 规则送往停滞的工作进程 |
+
+**独立双出口对照。** 复用[双出口夹具](verification.md#steam-游戏分流)的回包端，把 DNS 目标放进带 `owner` 的 nft 地址集合。只给指定 UID、尚未打标且命中集合的 IPv4 包打标，按 `fwmark` 选路。保留两个出口和策略规则，强杀持有 nft 套接字的进程。普通 UDP、已连接 UDP 和新 TCP 连接均按「直连 → 游戏 → 直连」切换，其他地址始终直连。本机库和镜像中的 libnftables 1.1.3、libnftnl 1.2.9 均通过。未验证已建立的 TCP 连接迁移。
+
+#### 统一出口后的 hostd 回归
+
+[当前实现](../crates/hostd/src/routes.rs)用一个 libnftables 上下文维护 DNS 和游戏链。短命的 `nft` 命令退出时会立即撤销自己创建的 `owner` 表。其他进程可以读取计数器，但无法写表。Kali 的库默认创建可继承的套接字，hostd 在启动子进程前设置了执行时关闭标志。
+
+- 在 Kali 7.3.7 的隔离网络用[真实 hostd 入口](verification.md#隔离网络回归)重测。强杀后保留 veth、工作进程和优先级 16000 的策略规则，DNS、普通 UDP、已连接 UDP 和新建 TCP 均恢复直连。工作进程退出后，下次建链清除了旧规则。同名表冲突导致激活失败，清理保留了原表。
+- [游戏双出口](verification.md#steam-游戏分流)中，额外在 `ip rule` 加 `uidrange` 会使已打标的流量走直连。保留 nft 的 `meta skuid` 检查，仅按标记选路后通过。分组重建保留 DNS 目标。映射地址不计入游戏出站，未映射的游戏地址仍按组计数。
+- 两项测试均使用本机库及镜像提取的 libnftables 1.1.3、libnftnl 1.2.9 复测。后者只替换这两个动态库，未运行完整双容器或官方游戏。
+
+#### 独立监听器
+
+Kali 7.3.7 的[多用户隔离回归](verification.md#独立监听回归)中，监听器为 `0:1000`，仅保留 NET_ADMIN 和 SYS_PTRACE。UID 1000 可建链，同组 UID 1001 被拒绝。另一挂载命名空间使用不同的 `/run` 启动 `serve`，仍无法占用已有网络租约。监听器被强杀时会话子进程一并退出，DNS 和双出口测试恢复直连。工作进程仍存活时重启监听器，可以按租约别名回收旧网卡。
+
+另用普通 UID 1000 运行 Release 控制端，将监听目录只读绑定到控制端的系统套接字目录。监听器重启前后，`/api/service` 都报告已授权，`/api/probe` 的 hostd 项均通过。
+
+#### 双容器实测
+
+同一断网 QEMU 环境用[双容器配置](../compose/README.md)启动本地 Release 控制端和独立 hostd。测试镜像仅含程序、入口和实验依赖。Docker Compose 启用 docker profile，Podman 分别使用 rootful 和 rootless 的镜像库。两种部署中，控制端的有效能力为空，hostd 仅有 NET_ADMIN 和 SYS_PTRACE。网页离线自检的隔离 TUN 和 hostd 项均通过。没有安装 Wine 和官方组件，未验证整套自检、桌面安全策略或真实节点。
+
+- 两端使用 UID 1000 和主组 1000 的测试账号。两种部署都拒绝了同组 UID 1001。Podman 控制端看到目录属主 65534、套接字 65534:1000。用 UID 1001 提供相同可见属主、属组和权限的临时测试套接字，控制端拒绝连接，对端收到 0 字节。仅检查文件权限的服务状态仍为可访问，实际身份检查由 Ping 和 Open 执行。
+- 在各自控制端容器内启动[模拟出口](../scripts/check-steam-routing)，经真实监听器 Open、Activate，DNS 返回 198.51.100.91，UDP 收到游戏出口回包。另从宿主发起同类会话，确认新 veth 的 `rp_filter` 为 2。正常结束后无残留分流规则。
+- Docker 活动会话中停止 hostd 收到 `host_stopped`，表和策略规则均撤销。Podman 强杀整个 hostd 容器后，nft 表消失，优先级 16000 的空策略规则仍在，重启时按租约清除。两端均可在不重启控制端的情况下重新通过 Ping。
+
+#### Kali 双容器联测
+
+Kali Linux 7.3.7、Docker 28.5.2、Compose 2.40.3。使用本地缓存的 GHCR 运行环境，覆盖本次工作区的 Release 程序和部署文件，Wine 10.0、libnftables 1.1.3。官方组件 5267 从本地安装目录导入临时数据卷。未使用宿主安装器。
+
+| 实验条件 | 结果 |
+| --- | --- |
+| 普通用户控制端用 Docker 默认 AppArmor 策略，保留 Compose 的 seccomp 和系统路径设置 | 两个引擎离线检测失败。`unshare -U true` 返回权限错误，内核记录 `docker-default` 拒绝 `userns_create` |
+| 仅测试控制端解除 AppArmor 限制 | 组件通过，Wine 引擎与 TUN 的本地 HTTP 和 UDP 往返正常。hostd Ping 通过，但 Open 失败。内核记录 `docker-default` 拒绝对 `unconfined` 工作进程的 `ptrace read` |
+| 临时测试 hostd 也解除 AppArmor 限制，保留原有两项能力 | Open 和 Stop 通过，网络快照恢复。复用已保存登录，在同一配置下进行一次真实节点联测 |
+
+Steam 商店智能匹配后，社区 HTTPS 200，证书有效，目标在本次 DNS 映射中，检测期间 TUN 回注 51 个 IP 包。宿主 curl 关闭显式代理访问商店同样返回 HTTPS 200，未单独验证该请求的选路。停止后 DNS 配置、IPv4 策略和路由、网卡、nftables 表清单与启动前一致，临时租约已撤销。
+
+**Podman 对照。** 同机 Podman 5.8.10、podman-compose 1.6.0，复用同一对程序和 5267。Rootless 控制端实际标签为 `unconfined`，有效能力为空，断网 HTTP 和 UDP 回环通过。Rootful hostd 实际标签为 `containers-default-0.67.3`。Ping 通过，Open 被拒，内核记录对 `unconfined` 的 `ptrace read` 拒绝。不能用普通用户的 `podman info` 推断 root 容器的策略。
+
+仅给 hostd 加载[具名策略](../packaging/apparmor/uu-linux-hybrid-hostd)，保留 enforce、NoNewPrivs 和原有两项能力。允许对未受限进程的 `ptrace read` 后，内核另报告打开 `/` 缺少读权限。增加非递归的 `/ r,` 后 Open、Activate、Stop 均通过。策略按对端标签授权，不能单靠标签区分桌面用户，hostd 仍需检查 UID 与进程归属。
+
+复用登录进行一次 Steam 商店智能匹配。社区 HTTPS 200、证书校验通过，命中 DNS 映射并回注 51 个 IP 包。宿主商店 HTTPS 200。停止后 IPv4 规则、路由、网卡和 DNS 配置恢复。该测试没有验证受其他 AppArmor 策略约束的游戏进程、真实对局或 Docker 控制端专用策略。
+
+**双容器权限组合复测。** [双容器配置](../compose/README.md)给 hostd 和 Docker 控制端设置 `apparmor=unconfined`。Podman 控制端保持 rootless 和默认安全策略。两种组合均使用缓存的 GHCR 运行环境、本地 Release 程序和组件 5267。离线自检及 Open、Stop 通过。复用登录，各做一次 Steam 商店智能匹配，社区均返回 HTTPS 200，证书有效，Docker 和 Podman 分别回注 51 和 49 个 IP 包。停止后 IPv4 规则、路由、网卡和 DNS 配置均与启动前一致。完整 Dockerfile 另行构建并通过镜像和存储测试。
+
+**DNS 刷新。** 宿主原子替换解析文件后，单文件绑定挂载仍引用旧文件。容器 hostd 改为每次建链从 PID 1 的根目录解析 `/etc/resolv.conf`。隔离测试中故意给容器设置错误的 DNS，分别替换宿主绝对符号链接的目标和链接本身，下一会话均读取新配置。进行中的会话不热更新。可选 AppArmor 策略在这项改动后仅验证语法。
+
+#### 部署权限与重启
+
+- 同一 Kali 环境的内核启用了 AppArmor，但 `apparmor.service` 为 disabled、inactive。容器运行时能加载自己的默认策略，不能由此推断系统开机时会加载项目的策略。临时加载的策略在重启后需要重新加载。检查时区分服务状态、容器进程的实际标签和内核拒绝记录。
+- 按[路由工作进程](../crates/controld/src/route.rs)和[隔离 DNS](../crates/controld/src/host_link.rs)的调用方式在独立命名空间复测，观察到创建用户、网络和挂载命名空间、将挂载传播设为递归私有、绑定临时解析文件到 `/etc/resolv.conf`。Docker 控制端还需核对 seccomp 和系统路径保护。AppArmor parser 5.0.2 能在一份文件里解析两个独立命名的策略及上述挂载规则，未加载或实测 Docker 控制端策略。
+- Rootless Podman 5.8.10 断网测试中，默认保护和仅指定 `unmask=/proc/sys/net` 均能创建 TUN、绑定 DNS 文件，但写入隔离 TUN 的 `rp_filter` 时返回只读文件系统。现有 `unmask=/proc/sys` 可在独立网络中设置 `rp_filter` 和 `ip_forward`。未修改宿主网络参数。
+- 用 `setpriv` 将 [serve 和 cleanup 的隔离回归](../scripts/check-host-recovery)限制到 NET_ADMIN、SYS_PTRACE 并禁止提权，标记冲突、激活失败、强杀和租约恢复均通过。添加相同 `CapabilityBoundingSet` 的临时单元通过 systemd 262 静态检查。实际系统单元尚未设置这一限制，需再验证桌面进程识别和 systemd 停机清理。
 
 ### Arch 纯 WoW64 的 DNS 捕获故障
 

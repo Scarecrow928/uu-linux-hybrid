@@ -1,0 +1,38 @@
+abi <abi/4.0>,
+include <tunables/global>
+
+# Optional container profile. Only applied when explicitly selected by name.
+profile uu-linux-hybrid-hostd flags=(attach_disconnected,mediate_deleted) {
+  include <abstractions/base>
+
+  capability net_admin,
+  capability sys_ptrace,
+  # Opening a worker network namespace and inspecting desktop groups need read, not trace.
+  ptrace (read) peer=unconfined,
+  network,
+  unix,
+
+  /usr/local/libexec/uu-linux-hybrid-hostd mrix,
+  /usr/{bin,sbin}/{ip,nft,test} mrix,
+  /etc/{resolv.conf,hosts,host.conf,nsswitch.conf,protocols,services,passwd,group} r,
+  /etc/iproute2/{,**} r,
+  /usr/{lib,share}/iproute2/{,**} r,
+  /usr/share/{zoneinfo,locale}/{,**} r,
+  /dev/{null,zero,tty,pts/*} rw,
+
+  # AppArmor can report an opened namespace handle as "/" on a detached mount.
+  / r,
+  /proc/ r,
+  /proc/1/root/ r,
+  /run/{systemd/resolve,NetworkManager,resolvconf}/*resolv.conf r,
+  /proc/{self,[0-9]*}/ r,
+  /proc/{self,[0-9]*}/{stat,status,maps,comm,cgroup,exe,uid_map,ns/net,fd/[0-9]*} r,
+  /proc/{net,sys/net,sys/kernel}/{,**} r,
+  /proc/{self,[0-9]*}/net/{,**} r,
+  /proc/{filesystems,crypto,mounts,meminfo} r,
+  /sys/{class/net,devices,fs/cgroup}/{,**} r,
+
+  /run/ r,
+  /run/uu-linux-hybrid-listener/{,**} rwk,
+  /run/uu-linux-hybrid-netconf/uuin[0-9a-f]*/rp_filter rw,
+}

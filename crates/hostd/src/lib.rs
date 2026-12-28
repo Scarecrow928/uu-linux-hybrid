@@ -2,9 +2,12 @@ use std::collections::BTreeSet;
 mod discovery;
 pub mod dns;
 mod game_routes;
+mod listener;
+pub use listener::listen;
 pub mod protocol;
 use protocol::{Event, Frames, Request, Routing, State};
 use std::time::{Duration, Instant};
+mod routes;
 mod traffic;
 use std::{
     fmt::Write as _,
@@ -13,7 +16,7 @@ use std::{
     net::{IpAddr, Ipv4Addr},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::fs::MetadataExt,
+        unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -143,7 +146,7 @@ pub fn ip(args: &[&str]) -> io::Result<()> {
     Ok(())
 }
 
-pub fn peer_uid(fd: std::os::fd::RawFd) -> io::Result<u32> {
+pub fn peer_credentials(fd: std::os::fd::RawFd) -> io::Result<libc::ucred> {
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of_val(&cred) as libc::socklen_t;
     let result = unsafe {
@@ -158,171 +161,7 @@ pub fn peer_uid(fd: std::os::fd::RawFd) -> io::Result<u32> {
     if result != 0 || len as usize != std::mem::size_of_val(&cred) {
         return Err(io::Error::last_os_error());
     }
-    Ok(cred.uid)
-}
-
-pub struct PolicyRoutes {
-    table: String,
-    link: String,
-    user: String,
-    destinations: Mutex<Option<BTreeSet<Ipv4Addr>>>,
-}
-
-impl PolicyRoutes {
-    pub fn table(pid: u32) -> String {
-        (1_000_000 + u64::from(pid)).to_string()
-    }
-
-    fn start(pid: u32, link: &HostLink, uid: u32) -> io::Result<Self> {
-        let table = Self::table(pid);
-        let user = format!("{uid}-{uid}");
-        // Pick a per-worker table and reserve an exact UID scoped rule ahead of the main table.
-        ip(&[
-            "rule", "add", "pref", "15999", "uidrange", &user, "lookup", &table, "protocol", "242",
-        ])?;
-        Ok(Self {
-            table,
-            link: link.name.clone(),
-            user,
-            destinations: Mutex::new(Some(BTreeSet::new())),
-        })
-    }
-
-    fn add(&self, destinations: &BTreeSet<Ipv4Addr>) -> io::Result<()> {
-        let mut installed = self.destinations.lock().unwrap();
-        let installed = installed.as_mut().ok_or(io::ErrorKind::Interrupted)?;
-        for destination in destinations
-            .difference(installed)
-            .copied()
-            .collect::<Vec<_>>()
-        {
-            if destination.octets()[..3] == [198, 18, 0] || installed.len() >= 4096 {
-                return Err(io::Error::other(
-                    "合成地址落在控制链路网段或超出路由数量上限",
-                ));
-            }
-            ip(&[
-                "route",
-                "add",
-                &format!("{destination}/32"),
-                "via",
-                PEER,
-                "dev",
-                &self.link,
-                "table",
-                &self.table,
-            ])?;
-            installed.insert(destination);
-        }
-        Ok(())
-    }
-
-    fn stop(&self) -> io::Result<()> {
-        if self.destinations.lock().unwrap().take().is_none() {
-            return Ok(());
-        }
-        Self::remove_rule(&self.table, &self.user)
-    }
-
-    fn remove_rule(table: &str, user: &str) -> io::Result<()> {
-        Self::delete_rule(
-            table,
-            &[
-                "rule", "del", "pref", "15999", "uidrange", user, "lookup", table, "protocol",
-                "242",
-            ],
-        )
-    }
-    fn delete_rule(table: &str, args: &[&str]) -> io::Result<()> {
-        let result = ip(args);
-        if result.is_err() {
-            let output = Command::new("/usr/sbin/ip")
-                .args(["-j", "rule", "show"])
-                .output()?;
-            if !output.status.success() {
-                return result;
-            }
-            let rules: Vec<serde_json::Value> =
-                serde_json::from_slice(&output.stdout).map_err(io::Error::other)?;
-            let table_number: u64 = table.parse().map_err(io::Error::other)?;
-            if rules.iter().any(|rule| {
-                rule["table"].as_str() == Some(table)
-                    || rule["table"].as_u64() == Some(table_number)
-            }) {
-                return result;
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Drop for PolicyRoutes {
-    fn drop(&mut self) {
-        let _ = self.stop();
-    }
-}
-
-pub struct DnsRedirect {
-    table: Option<String>,
-}
-
-impl DnsRedirect {
-    pub fn table(pid: u32) -> String {
-        format!("uu_linux_hybrid_dns_{pid}")
-    }
-
-    fn start(pid: u32, uid: u32, mark: u32, port: u16, resolvers: &[IpAddr]) -> io::Result<Self> {
-        let table = Self::table(pid);
-        let zone = 1000 + pid % 60_000;
-        let mut config = format!(
-            "table inet {table} {{\n chain zone {{\n  type filter hook output priority raw; policy accept;\n"
-        );
-        // Give diverted DNS flows a separate conntrack zone. On removal even a browser
-        // reusing an existing UDP socket falls back to its original resolver immediately.
-        for resolver in resolvers {
-            let family = if resolver.is_ipv4() { "ip" } else { "ip6" };
-            writeln!(&mut config, "  meta skuid {uid} meta mark != {mark} {family} daddr {resolver} udp dport 53 ct zone set {zone}").unwrap();
-        }
-        for address in ["127.0.0.1", "::1"] {
-            let family = if address.contains(':') { "ip6" } else { "ip" };
-            writeln!(
-                &mut config,
-                "  {family} saddr {address} udp sport {port} ct zone set {zone}"
-            )
-            .unwrap();
-        }
-        config
-            .push_str(" }\n chain dns {\n  type nat hook output priority dstnat; policy accept;\n");
-        for resolver in resolvers {
-            let family = if resolver.is_ipv4() { "ip" } else { "ip6" };
-            for protocol in ["udp", "tcp"] {
-                writeln!(&mut config, "  meta skuid {uid} meta mark != {mark} {family} daddr {resolver} {protocol} dport 53 redirect to :{port}").unwrap();
-            }
-        }
-        config.push_str(" }\n}\n");
-        nft(&config)?;
-        Ok(Self { table: Some(table) })
-    }
-
-    fn stop(&mut self) -> io::Result<()> {
-        if let Some(table) = &self.table {
-            Self::remove(table)?;
-            self.table = None;
-        }
-        Ok(())
-    }
-
-    fn remove(table: &str) -> io::Result<()> {
-        nft(&format!(
-            "add table inet {table}\ndelete table inet {table}\n"
-        ))
-    }
-}
-
-impl Drop for DnsRedirect {
-    fn drop(&mut self) {
-        let _ = self.stop();
-    }
+    Ok(cred)
 }
 
 pub fn nft(config: &str) -> io::Result<()> {
@@ -348,7 +187,7 @@ pub fn helper(in_fixture: bool) -> io::Result<()> {
         }
     }
     write_timeout(5)?;
-    let uid = peer_uid(libc::STDIN_FILENO)?;
+    let uid = peer_credentials(libc::STDIN_FILENO)?.uid;
     let mut frames = Frames::default();
     let pid = match frames.receive(libc::STDIN_FILENO, Instant::now() + Duration::from_secs(5))? {
         Some(Request::Ping) => return Event::Pong.report(),
@@ -363,7 +202,7 @@ pub fn helper(in_fixture: bool) -> io::Result<()> {
     lease(
         pid,
         uid,
-        system_resolvers()?,
+        system_resolvers(state.as_deref() == Some(Path::new(listener::LEASE)))?,
         in_fixture,
         state.as_deref(),
         frames,
@@ -396,8 +235,10 @@ fn service_state() -> io::Result<PathBuf> {
     }
     let path = std::env::var_os("RUNTIME_DIRECTORY")
         .map(PathBuf::from)
-        .filter(|path| path.parent() == Some(Path::new("/run")))
-        .ok_or_else(|| io::Error::other("缺少 systemd 管理的运行目录"))?;
+        .filter(|path| {
+            path.parent() == Some(Path::new("/run")) || path == Path::new(listener::STATE)
+        })
+        .ok_or_else(|| io::Error::other("缺少宿主服务运行目录"))?;
     let metadata = fs::symlink_metadata(&path)?;
     if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o077 != 0 {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -417,10 +258,10 @@ pub fn cleanup_service() -> io::Result<()> {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LeaseRecord {
     pub pid: u32,
-    uid: u32,
-    pub id: u32,
+    id: u32,
 }
 
 pub fn cleanup_lease(path: &Path) -> io::Result<()> {
@@ -445,21 +286,42 @@ fn cleanup_with(
     path: &Path,
     finish_link: impl FnOnce(&str, u32) -> io::Result<()>,
 ) -> io::Result<()> {
-    let LeaseRecord { pid, uid, id } = match fs::read(path) {
-        Ok(data) => serde_json::from_slice(&data)?,
+    // The listener's runtime directory may be reused after a crash.
+    // Never follow a substituted symlink or wait for a writer on a FIFO.
+    let mut file = match fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    let game = game_routes::cleanup(id);
-    let dns = DnsRedirect::remove(&DnsRedirect::table(id));
-    let routes = PolicyRoutes::remove_rule(&PolicyRoutes::table(id), &format!("{uid}-{uid}"));
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != 0
+        || metadata.mode() & 0o022 != 0
+        || metadata.len() > 1024
+    {
+        return Err(io::Error::other("宿主网络租约文件异常"));
+    }
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)?;
+    let LeaseRecord { pid, id } = serde_json::from_slice(&data)?;
+    let routes = routes::cleanup(id);
     let link = finish_link(&HostLink::name(pid), id);
-    game.and(dns).and(routes).and(link)?;
+    routes.and(link)?;
     fs::remove_file(path)
 }
 
-pub fn system_resolvers() -> io::Result<Vec<IpAddr>> {
-    Ok(fs::read_to_string("/etc/resolv.conf")?
+fn system_resolvers(container: bool) -> io::Result<Vec<IpAddr>> {
+    let text = if container {
+        // A bind mount would keep the old inode after a DNS change.
+        listener::resolv_conf(&fs::File::open("/proc/1/root")?)?
+    } else {
+        fs::read_to_string("/etc/resolv.conf")?
+    };
+    Ok(text
         .lines()
         .filter_map(|line| {
             let mut words = line.split_whitespace();
@@ -477,8 +339,20 @@ extern "C" fn end_lease(_: libc::c_int) {
     HELPER_STOP.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+fn install_stop_handlers() -> io::Result<()> {
+    let mut handler: libc::sigaction = unsafe { std::mem::zeroed() };
+    handler.sa_sigaction = end_lease as *const () as usize;
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        if unsafe { libc::sigaction(signal, &handler, std::ptr::null_mut()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 fn watch_controller(
     worker: &OwnedFd,
+    routes: &routes::Routes,
     mut game: Option<game_routes::GameRoutes>,
     mut frames: Frames,
 ) -> io::Result<()> {
@@ -514,6 +388,10 @@ fn watch_controller(
         if events[0].revents & libc::POLLIN != 0 || frames.complete() {
             match frames.receive(libc::STDIN_FILENO, Instant::now()) {
                 Ok(Some(Request::Stop)) => break,
+                Ok(Some(Request::CheckMapping { address })) => Event::Mapping {
+                    mapped: routes.mapped(address),
+                }
+                .report()?,
                 Ok(Some(cmd)) => match &mut game {
                     Some(game) => game.command(cmd)?.report()?,
                     None => Event::Rejected {
@@ -566,12 +444,21 @@ fn verified_namespace(pid: u32, uid: u32) -> io::Result<(fs::File, OwnedFd)> {
     Ok((namespace, worker))
 }
 
-fn network_lock() -> io::Result<fs::File> {
-    let directory = fs::File::open("/run/uu-linux-hybrid-host")?;
-    if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
-        return Err(io::Error::other("宿主机已有网络接入会话"));
-    }
-    Ok(directory)
+// Containers may have a private /run. Abstract Unix addresses are scoped
+// to the network namespace and disappear when the last fd is closed.
+fn network_lock() -> io::Result<std::os::unix::net::UnixDatagram> {
+    use std::os::{
+        linux::net::SocketAddrExt,
+        unix::net::{SocketAddr, UnixDatagram},
+    };
+    let address = SocketAddr::from_abstract_name(b"uu-linux-hybrid-hostd.lease")?;
+    UnixDatagram::bind_addr(&address).map_err(|e| {
+        if e.kind() == io::ErrorKind::AddrInUse {
+            io::Error::new(e.kind(), "宿主机已有网络接入会话")
+        } else {
+            e
+        }
+    })
 }
 
 // Called under the host-wide lock, before publishing a new lease. Only
@@ -624,21 +511,16 @@ pub fn lease(
     let _exclusive = if in_fixture {
         None
     } else {
-        let directory = network_lock()?;
-        recover_abandoned(state)?;
-        Some(directory)
-    };
-    let mut handler: libc::sigaction = unsafe { std::mem::zeroed() };
-    handler.sa_sigaction = end_lease as *const () as usize;
-    for signal in [libc::SIGTERM, libc::SIGINT] {
-        if unsafe { libc::sigaction(signal, &handler, std::ptr::null_mut()) } < 0 {
-            return Err(io::Error::last_os_error());
+        let lock = network_lock()?;
+        if state == Some(Path::new(listener::LEASE)) {
+            listener::recover_locked()?;
+        } else {
+            recover_abandoned(state)?;
         }
-    }
-    // Use a fresh resource identifier for each lease, independent of worker PID reuse.
-    let mut random = [0; 4];
-    fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
-    let id = u32::from_ne_bytes(random) & 0x7fff_ffff;
+        Some(lock)
+    };
+    install_stop_handlers()?;
+    let id = routes::lease_id()?;
     let named = format!("/sys/class/net/{}", HostLink::name(pid));
     // sysfs can reflect a different network namespace in the isolated test.
     if !in_fixture && Path::new(&named).try_exists()? {
@@ -647,10 +529,12 @@ pub fn lease(
     if let Some(state) = state {
         // Publish the recovery record before making any network changes.
         let candidate = state.with_extension("pending");
-        fs::write(
-            &candidate,
-            serde_json::to_vec(&LeaseRecord { pid, uid, id })?,
-        )?;
+        let mut file = fs::File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)?;
+        file.write_all(&serde_json::to_vec(&LeaseRecord { pid, id })?)?;
         fs::rename(candidate, state)?;
     }
     let mut link = HostLink::attach(pid, id, &namespace)?;
@@ -690,19 +574,12 @@ pub fn lease(
         }
     };
     let enabled = targets.enabled();
-    let routes = Arc::new(PolicyRoutes::start(id, &link, uid)?);
-    let registered = routes.clone();
-    let proxy = dns::Proxy::start(
-        resolvers.clone(),
-        mark,
-        Arc::new(move |addresses| registered.add(addresses)),
-    )?;
-    let mut redirect = DnsRedirect::start(id, uid, mark, proxy.port, &resolvers)?;
+    let (mut routes, proxy) = routes::Routes::start(id, &link, uid, mark, resolvers)?;
     let game = if enabled {
-        match game_routes::GameRoutes::start(id, uid, targets, &link, in_fixture) {
+        match game_routes::GameRoutes::start(uid, targets, &routes, in_fixture) {
             Ok(game) => Some(game),
             Err(_) => {
-                game_routes::cleanup(id)?;
+                routes.apply(&routes.flush_game_rules())?;
                 Event::Routing(Routing {
                     state: State::Unsupported,
                     source: None,
@@ -721,17 +598,11 @@ pub fn lease(
     // stdin belongs to the controller. An unexpected controller exit also releases the lease.
     let result = Event::HostReady
         .report()
-        .and_then(|_| watch_controller(&worker, game, frames));
-    let cleanup = if enabled {
-        game_routes::cleanup(id)
-    } else {
-        Ok(())
-    };
-    let dns = redirect.stop();
+        .and_then(|_| watch_controller(&worker, &routes, game, frames));
     drop(proxy);
     let rules = routes.stop();
     let link_result = link.remove();
-    let result = result.and(cleanup).and(dns).and(rules).and(link_result);
+    let result = result.and(rules).and(link_result);
     if result.is_ok() {
         report_stopped(state)?;
     }

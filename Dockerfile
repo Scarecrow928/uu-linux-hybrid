@@ -9,11 +9,10 @@ RUN npm run build
 
 FROM docker.io/library/rust:1.100-trixie AS build
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends gcc-mingw-w64-i686 \
+    && apt-get install -y --no-install-recommends gcc-mingw-w64-i686 libnftables1 \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY Cargo.toml Cargo.lock Makefile ./
-COPY packaging/ packaging/
 COPY crates/ crates/
 COPY engine/ engine/
 COPY --from=web /web/dist /web-dist
@@ -21,7 +20,8 @@ ARG UU_BUILD_COMMIT
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     UU_WEB_DIST=/web-dist make build \
-    && make DESTDIR=/stage install
+    && install -Dm755 target/release/uu-linux-hybrid-controld /stage/usr/local/bin/uu-linux-hybrid-controld \
+    && install -Dm755 target/release/uu-linux-hybrid-hostd /stage/usr/local/libexec/uu-linux-hybrid-hostd
 
 FROM docker.io/library/debian:trixie-slim
 RUN dpkg --add-architecture i386 \
@@ -31,26 +31,10 @@ RUN dpkg --add-architecture i386 \
        nftables openssl slirp4netns util-linux wine wine32:i386 \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -o 1000 -g 1000 -m 0700 /var/lib/uu-linux-hybrid
-COPY --from=build /stage/usr/local/bin/uu-linux-hybrid-controld /usr/local/bin/
-COPY --from=build /stage/usr/local/libexec/uu-linux-hybrid-hostd /usr/local/share/uu-linux-hybrid/host/
-COPY --from=build /stage/usr/local/lib/systemd/system/ /usr/local/share/uu-linux-hybrid/host/
-COPY --from=build /stage/usr/local/lib/sysusers.d/ /usr/local/share/uu-linux-hybrid/host/sysusers.d/
-COPY packaging/helper packaging/uu-linux-hybrid-hostd-relay.* /usr/local/share/uu-linux-hybrid/host/
-COPY compose.yaml compose.full.yaml compose.docker.yaml /opt/uu-linux-hybrid/
-ENV HOME=/var/lib/uu-linux-hybrid \
-    XDG_CONFIG_HOME=/etc \
-    UU_LISTEN=127.0.0.1:8787 \
-    UU_HOST_INGRESS=1 \
-    UU_COMPONENTS_DIR=/var/lib/uu-linux-hybrid/components \
-    UU_CREDENTIAL_BACKEND=file \
-    UU_STATE_DIR=/var/lib/uu-linux-hybrid/state \
-    UU_CREDENTIAL_KEY_PATH=/var/lib/uu-linux-hybrid/account.key \
-    UU_CACHE_DIR=/var/lib/uu-linux-hybrid/cache \
-    UU_INSTALL_TEMP_DIR=/tmp/uu-linux-hybrid-runtime/install
-RUN printf '%s\n' '#!/bin/sh' 'exec curl --noproxy "*" -fsS -o /dev/null "http://$UU_LISTEN/healthz"' > /usr/local/bin/uu-linux-hybrid-health \
-    && chmod 0755 /usr/local/bin/uu-linux-hybrid-health
+COPY --from=build /stage/ /
+COPY compose/compose.*.yaml compose/.env.example compose/config.toml.example /opt/uu-linux-hybrid/
+ENV HOME=/var/lib/uu-linux-hybrid UU_CONTAINER_ROOT=/var/lib/uu-linux-hybrid
 WORKDIR /
 USER 1000:1000
 STOPSIGNAL SIGTERM
-COPY --chmod=0755 packaging/container-entrypoint /usr/local/bin/uu-linux-hybrid-entrypoint
-ENTRYPOINT ["/usr/local/bin/uu-linux-hybrid-entrypoint"]
+ENTRYPOINT ["/usr/local/bin/uu-linux-hybrid-controld"]

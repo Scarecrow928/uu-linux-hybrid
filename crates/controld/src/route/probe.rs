@@ -242,7 +242,7 @@ pub fn host_fixture_namespace(targets: &[String]) -> Result<()> {
     let result = (|| -> Result<usize> {
         session.wait_ready(&cancel)?;
         let direct = dns_lookup(unrelated)?;
-        if uses_host_link(direct)? {
+        if session.mapped(direct)? {
             return Err("未命中的域名进入了加速路由".into());
         }
         println!("{unrelated} 通过普通出口解析，直接解析地址 {direct_before} → {direct}。");
@@ -284,13 +284,6 @@ pub fn host_fixture_namespace(targets: &[String]) -> Result<()> {
         .and_then(|number| number.parse::<u64>().ok())
         .unwrap_or(0);
     println!("转发期间回注 {injected} 个 IP 包。");
-    for (host, _) in resources {
-        if let Ok(address) = dns_lookup(host)
-            && uses_host_link(address)?
-        {
-            return Err(format!("停止后 {host} 仍使用加速路由").into());
-        }
-    }
     let rules = Command::new("/usr/sbin/ip")
         .args(["rule", "show"])
         .output()?;
@@ -299,8 +292,8 @@ pub fn host_fixture_namespace(targets: &[String]) -> Result<()> {
         .output()?;
     if !rules.status.success()
         || !firewall.status.success()
-        || String::from_utf8_lossy(&rules.stdout).contains("15999:")
-        || String::from_utf8_lossy(&firewall.stdout).contains("uu_linux_hybrid_dns_")
+        || String::from_utf8_lossy(&rules.stdout).contains("16000:")
+        || String::from_utf8_lossy(&firewall.stdout).contains("uu_linux_hybrid_")
     {
         return Err("宿主机联测结束后发现残留的策略或 DNS 规则".into());
     }
@@ -318,7 +311,7 @@ fn check_host_target(
     cancel: &AtomicBool,
 ) -> Result<()> {
     let address = dns_lookup(host)?;
-    if !uses_host_link(address)? {
+    if !session.mapped(address)? {
         return Err(format!("默认解析的 {host} 地址未进入加速网卡（{address}）").into());
     }
     let (status, packets) = session.verify_host(host, file, cancel)?;
@@ -326,12 +319,6 @@ fn check_host_target(
         "默认 DNS 解析得到 {host} 合成地址 {address}，无代理参数的 HTTPS 请求返回 {status}，新增 {packets} 个 TUN 回包。"
     );
     Ok(())
-}
-
-fn uses_host_link(address: std::net::Ipv4Addr) -> io::Result<bool> {
-    Ok(ip_route(address)?
-        .split_whitespace()
-        .any(|word| word.starts_with("uuin")))
 }
 
 fn dns_lookup(host: &str) -> Result<std::net::Ipv4Addr> {

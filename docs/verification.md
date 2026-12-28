@@ -11,6 +11,7 @@ cargo test --workspace --locked --offline
 cargo build --locked --offline -p uu-linux-hybrid-hostd
 cargo build --locked --offline -p uu-linux-hybrid-controld
 scripts/check-product-baseline
+scripts/check-host-recovery
 target/debug/uu-linux-hybrid-controld --check-host-link
 npm --prefix web run typecheck
 PLAYWRIGHT_CHROMIUM_PATH=/usr/bin/chromium npm --prefix web test -- --workers=1
@@ -27,7 +28,13 @@ PLAYWRIGHT_CHROMIUM_PATH=/usr/bin/chromium npm --prefix web test -- --workers=1
 
 [测试入口](../crates/controld/src/host_link.rs) 自动创建隔离网络、本地 DNS 和合成引擎。激活后检查 `route.example` 解析到 `198.51.100.17`，并通过 TUN 收发 UDP 42000 回显。带 EDNS 填充的 4140 字节查询和应答应完整转发。`retry.example` 的首选解析器返回 SERVFAIL，必须由备用解析器返回 127.0.0.3。辅助进程被杀后，先检查旧网卡仍在时 DNS 已恢复且网卡和租约仍保留，再检查完整清理。启动中断在激活前测试。模拟同名网卡替换时，清理程序应保留替代网卡和租约，待替代网卡移除后再完成清理。其余场景覆盖正常停止、控制连接断开、引擎退出和辅助进程被杀。退出码为 0 表示全部通过。
 
-辅助进程被杀时，测试程序直接调用租约清理函数。真实套接字授权和 systemd 的 `ExecStopPost` 需[单独验收](#systemd-授权与回滚)。
+[强杀恢复检查](../scripts/check-host-recovery) 用普通用户运行 `scripts/check-host-recovery [hostd 路径]`。默认使用 debug 构建。在独立用户、挂载和网络命名空间中，用临时 `/run`、`/etc` 和 Unix 套接字对驱动真实的 `hostd serve`。先占用整段网络标记，确认 hostd 在写入租约前拒绝接入。再制造同名表冲突，确认激活失败后原表仍在。双出口测试中，强杀 hostd 时保留工作进程和策略规则，复用原 DNS、普通 UDP 和已连接 UDP 套接字，并新建 TCP 连接。都应恢复直连。跳过停机清理，退出工作进程，下一次建链应先收回旧租约。最后与初始网络状态对比。真实套接字授权和 systemd 的 `ExecStopPost` 需[单独验收](#systemd-授权与回滚)。
+
+### 独立监听回归
+
+普通用户构建后运行 `scripts/check-host-listener [hostd 路径]`，默认使用 debug 构建。需支持 `unshare --map-auto`，为当前用户分配了从属 UID/GID，并安装了 newuidmap、newgidmap 和 setpriv。脚本在独立的用户、PID、挂载和网络命名空间中创建临时运行目录，无需 sudo 或已安装的系统服务。
+
+以独立挂载模拟过期 DNS，替换宿主解析文件和符号链接后重新建链。检查不安全目录、套接字替换、异常租约、重复启动及同组不同 UID。加速期间并发 ping 应成功，第二次接入及从另一挂载命名空间发起的 `serve` 应被拒绝。分别测试停止、断连、子进程退出、监听器强杀重启和 SIGTERM。最后暂停会话子进程，确认停机宽限期结束后仍能恢复直连并收回租约。
 
 ### Steam 游戏分流
 
@@ -43,7 +50,7 @@ python3 scripts/check-steam-routing /usr/bin/uu-linux-hybrid-controld
 
 两个模拟出口在相同的 IP 和端口返回不同标记。检查 Steam 直属与按 AppID 嵌套的 scope、两种布局并存、同一 slice 内相似 AppID 隔离、游戏先启动和后启动、已有 UDP 套接字与新建 TCP 连接。首包直连会提示，绑定后的路径不符才算失败。检查多组共用计数、重新绑定归零，以及局域网、已有标记和无关进程保持直连。
 
-原生进程用临时可执行文件测试。对照精确名称和归一化名称、同名映像的不同单元、共享时撤销和恢复。手动匹配检查同组聚合、多选、过期及重复编号、恢复自动和半条消息期间引擎退出。用带转义字符的用户服务模拟启动器。独占别名检查自动匹配、游戏子进程、第二组出现与退出、同名重建和无关父进程。仅推荐时检查确认前直连、先绑定再启动、按游戏 PID 找到整组、退出重启后计数连续和组销毁后解绑。最后运行 `--check-host-link` 检查动态 UDP、DNS、TUN 和异常回滚。脚本使用控制端内置的 hostd 夹具与合成对端，未加载官方 DLL。
+分组变化前登记 DNS 地址，确认变化后仍能命中、跳过已有标记且不重复计入游戏流量。原生进程用临时可执行文件测试。对照精确名称和归一化名称、同名映像的不同单元、共享时撤销和恢复。手动匹配检查同组聚合、多选、过期及重复编号、恢复自动和半条消息期间引擎退出。用带转义字符的用户服务模拟启动器。独占别名检查自动匹配、游戏子进程、第二组出现与退出、同名重建和无关父进程。仅推荐时检查确认前直连、先绑定再启动、按游戏 PID 找到整组、退出重启后计数连续和组销毁后解绑。最后运行 `--check-host-link` 检查动态 UDP、DNS、TUN 和异常回滚。脚本使用控制端内置的 hostd 夹具与合成对端，未加载官方 DLL。
 
 真实桌面验收需同步更新 hostd 和控制端。选有路由节点的游戏，从网页启动并进入实际对局。分别检查 Steam / Proton 自动匹配、非 Steam 独立分组匹配和手动恢复自动。用 `ss -uapn --cgroup` 在本地确认套接字归属，对照诊断页的匹配来源、分组数、游戏出站和 TUN 收发。若测试 Minecraft Java 版，先只打开原生启动器，观察是否自动匹配。进入游戏后核对 Java 是否同组及出站计数。全部退出后应恢复等待，再次启动应识别新组。检查无关应用不受影响。停止加速后检查网络回滚。请勿上传包含玩家地址的原始输出。
 
@@ -77,7 +84,7 @@ done
 
 ## 安装布局
 
-准备网页依赖后执行 `make build` 和 `scripts/check-install-layout`。脚本在临时根目录比对手动安装、发行版和自定义前缀的文件、权限及单元路径，测试仅安装宿主程序、重复安装及卸载。它会拦截构建、服务管理和系统用户管理命令，检查卸载后保留的用户数据和自定义单元配置。容器安装清单或服务单元残留时，确认默认前缀的安装和卸载都不会改动共享的 hostd 文件。
+准备网页依赖后执行 `make build` 和 `scripts/check-install-layout`。脚本在临时根目录比对手动安装、发行版和自定义前缀的文件、权限及单元路径，测试仅安装宿主程序、重复安装及卸载。它会拦截构建、服务管理和系统用户管理命令，检查卸载后保留的用户数据和自定义单元配置。旧安装清单或自定义服务单元存在时，确认默认前缀的安装和卸载都不会改动共享的 hostd 文件。
 
 ### Arch 包验收
 
@@ -111,7 +118,7 @@ podman build --platform linux/amd64 -t localhost/uu-linux-hybrid:check .
 CONTAINER_ENGINE=podman scripts/check-image localhost/uu-linux-hybrid:check
 ```
 
-推送到 `main` 时，若改动仅涉及 `docs/` 或 Markdown 文件，跳过镜像构建。其他推送自动构建，冒烟测试通过后只发布 `ghcr.io/scarecrow928/uu-linux-hybrid:latest`。发布任务串行执行，避免中断正在进行的清理。手动运行 Container image 只构建和测试。检查包含架构、默认入口、本地健康检查、安装器载荷、Compose 文件和已知网易组件文件名。Wine 自带的系统 DLL 属于运行依赖。
+推送到 `main` 时，若改动仅涉及 `docs/` 或 Markdown 文件，跳过镜像构建。其他推送自动构建，冒烟测试通过后只发布 `ghcr.io/scarecrow928/uu-linux-hybrid:latest`。发布任务串行执行，避免中断正在进行的清理。手动运行 Container image 只构建和测试。检查包含架构、默认入口、本地健康检查、hostd 可执行文件、Compose 文件和已知网易组件文件名。Wine 自带的系统 DLL 属于运行依赖。
 
 工作流使用内置 GITHUB_TOKEN，权限为 contents 只读、packages 可写。仅构建 amd64，关闭 provenance 和 SBOM。推送后匿名拉取并校验提交号，确认远端为单镜像清单且包中唯一标签为对应的 latest，再清理无标签版本。清理失败时保留新镜像，检查包设置中 Manage Actions access 是否授予本仓库 Admin。
 
@@ -125,21 +132,22 @@ podman image inspect --format '{{.Digest}} {{index .Labels "org.opencontainers.i
 
 ## Compose
 
-运行 `scripts/check-compose 本地镜像名 [测试端口]`，默认端口为 38765。用镜像导出的两份 Podman 配置分别启动、停止、重启、重建并执行健康检查。只将中继挂载替换为空目录。检查宿主数据目录和密钥的属主、权限、密钥复用、独立密钥、缓存和最近记录跨容器重建保留、Wine 重置及异常输入。脚本不安装服务、不登录。
+运行 `scripts/check-compose 本地镜像名 [测试端口]`，默认端口为 38765。脚本从镜像导出 Podman 控制端配置，使用空通信目录和临时数据，验证 TOML 监听、环境变量覆盖、健康检查、重建、目录归属、缓存保留、密钥复用、独立密钥、禁用持久化和异常输入。不会接入宿主或登录。
 
-Docker 单独验证。先用 `UU_HOST_GID=1234 docker compose -f compose.docker.yaml config -q` 检查配置。在有 Rootful Docker 的测试机按[部署说明](container.md#docker)启动，核对容器用户、授权组、数据目录属主和健康状态。配置解析不能代替实际启动。另用非 1000 的宿主账号检查容器内为 1000:1000，挂载文件在宿主归该账号所有。真实中继和游戏流量另验。
+`scripts/check-image` 核对镜像内三份 Compose 文件和两个模板。Docker 下还会渲染配置，验证 Docker 同时启动两个服务、Podman 各自只启动一个服务、两份 hostd 配置一致，并检查身份映射、能力、设备、安全选项和只读通信目录。只解析配置，不在 CI 启动宿主网络服务。
 
-## 镜像安装器
+在隔离虚拟机按[双容器部署](../compose/README.md)分别启动两种组合。不要同时启动。验收顺序如下。
 
-运行 `scripts/check-container-helper 本地镜像名`。断网临时容器模拟 sudo 和 systemd，使用容器自己的用户组数据库。用伪终端确认管道安装和卸载，检查回车、拒绝、无效输入和无终端时均不调用 sudo。覆盖损坏输入、取消授权、并发、缺失或修改文件、升级、安装中断、重复操作和组成员归属。模拟 Debian 和 Arch 原生包冲突，核对卸载命令，确认冲突不会请求 sudo，移除原生包会保留容器版 hostd 和授权。
-
-真实验收用隔离虚拟机。连续安装三次，首次新增组权限后重新登录。通过用户中继建立[系统集成测试会话](#systemd-授权与回滚)，同版重装后回显应继续成功。保持连接，换用系统单元有变化的镜像升级，确认租约释放、网络快照恢复。再验证带会话卸载及重复卸载，确认保留已有组、成员、配置和密钥。
+1. 检查 hostd 与宿主 PID 1 的 cgroup 命名空间相同、有效能力为 `81000`（十六进制），控制端为零。控制端只能读通信目录，不能访问 `.state`。两端 `NoNewPrivs` 都是 1。启用 AppArmor 时核对实际标签，默认 hostd 和 Docker 控制端应为 `unconfined`，rootless Podman 控制端沿用运行时设置。
+2. 在网页运行离线自检，确认 hostd 项通过。Ping 只检查身份和应答，仍须对实际隔离工作进程验证 Open 和 Stop。遇到权限拒绝时对照[Kali 的两处 AppArmor 检查](research.md#kali-双容器联测)。用同组不同 UID 连接，不能收到 Pong。Podman 再按[身份对照](research.md#双容器实测)检查未映射用户不能冒充监听器。
+3. 从控制端容器内以普通用户在独立网络启动模拟出口，按[监听器夹具](../scripts/check-host-listener)发送 Open、Activate，检查测试 DNS 和 UDP 回包。记录 `ip rule`、`ip link`、`nft list tables`。分别停止会话、结束工作进程、停止和强杀 hostd。强杀后表应自动消失，重启后再核对规则、网卡和租约全部恢复，原控制端自检重新通过。
+4. 桌面实测单独核对系统 DNS、应用组识别和真实游戏，并在停止后对比网络快照。模拟出口不覆盖 Wine 或节点通信。
 
 ## systemd 授权与回滚
 
 在可重启的隔离虚拟机中使用真实系统单元和两个普通用户。开发机上安装或卸载宿主服务须先确认。不要自动结束用户会话。
 
-1. 用 `getent group uu-linux-hybrid` 查组号。加组前后分别在登录终端运行 `id -G` 和 `systemd-run --user --quiet --wait --pipe --collect id -G`。前者对应原生直连，后者对应用户中继。两处已有目标组即可继续。
+1. 用 `getent group uu-linux-hybrid` 查组号。加组前后分别在登录终端运行 `id -G` 和 `systemd-run --user --quiet --wait --pipe --collect id -G`。前者对应手动运行，后者对应用户服务。两处已有目标组即可继续。
 2. 普通用户注销全部会话，等用户管理器退出再登录。用 `loginctl show-user "$USER" -p Linger` 检查驻留设置。启用 linger 时重新登录可能只刷新终端的组，若用户服务仍缺组，保存工作后重启再查。
 3. 检查系统套接字为 root 拥有、专属组可读写、权限 0660。非组员应无法连接。组员提交其他 UID 的工作进程应被拒绝。第二个同 UID 会话也不能抢占首个会话，原会话仍应能收发数据。
 4. 在断网虚拟机中，通过真实 hostd 套接字建立合成会话。建链前、激活后、退出后分别记录 `ip -4 rule`、`ip -4 route show table all`、`nft list tables`、`ip -o link` 和 `/etc/resolv.conf`。按[隔离网络回归](#隔离网络回归)的各场景核对 DNS、UDP 回显和资源恢复。强制退出时检查对应 hostd 实例的 journal，确认 systemd 执行了清理，随后重新查询原 DNS。
@@ -226,12 +234,12 @@ UU_ENGINE_DIR=/绝对路径/5267 cargo test --locked --offline -p uu-linux-hybri
 
 ## 安装验收与交接
 
-在干净环境按 [README](../README.md#安装) 拉取镜像、安装并验证授权，启动后更新组件。用测试卷验证容器重建后的登录恢复。经授权后复用会话完成一次 Steam 社区桌面验收，最后按[容器部署](container.md)检查卸载和数据保留。记录镜像摘要、controld 和 hostd 的构建来源及官方组件版本。
+在干净环境按[容器部署](../compose/README.md)拉取镜像、启动并验证授权，启动后更新组件。用测试卷验证容器重建后的登录恢复。经授权后复用会话完成一次 Steam 社区桌面验收，最后停用容器，检查网络恢复和数据保留。记录镜像摘要、controld 和 hostd 的构建来源及官方组件版本。
 
 交接时注明样本与实际运行构建、测试环境、最后通过的阶段、首个失败阶段、网络恢复结果及下一项可区分原因的检查。
 
 ## DNS 与回滚排查
 
-宿主分流只接收当前用户发往已登记解析器的 53 端口请求。应用自带 DoH、已有缓存及通过独立服务解析的请求可能不经过该路径。先对比系统解析、浏览器实际连接和目标 IP 路由。相同域名的并发引擎查询会合并，繁忙时返回 SERVFAIL。系统 DNS 返回 SERVFAIL 或 REFUSED 时尝试备用解析器，NXDOMAIN 直接返回。
+宿主分流只接收当前用户发往已登记解析器的 53 端口请求。应用自带 DoH、已有缓存及通过独立服务解析的请求可能不经过该路径。用系统解析结果对照浏览器实际连接的 IP。打标发生在初次路由查询之后，单独运行 `ip route get` 无法判断分流。网页联测会核对实际 HTTPS 对端是否在宿主租约的 DNS 映射中，同时检查 HTTP 状态、证书和 TUN 回包。相同域名的并发引擎查询会合并，繁忙时返回 SERVFAIL。系统 DNS 返回 SERVFAIL 或 REFUSED 时尝试备用解析器，NXDOMAIN 直接返回。
 
-若停止后网络异常，先检查 `journalctl -b -u 'uu-linux-hybrid-hostd@*.service'`，对照 `ip -4 rule`、`ip -o link` 和 `sudo nft list tables`。保留 `/run/uu-linux-hybrid-host-*/lease` 供恢复，勿直接删除租约或清空整张路由表。真实 systemd 验收还需在一次性环境模拟清理失败，确认租约留存、卸载中止及恢复后重试成功。
+若停止后网络异常，对照 `ip -4 rule`、`ip -o link` 和 `sudo nft list tables`。原生版检查 `journalctl -b -u 'uu-linux-hybrid-hostd@*.service'` 和 `/run/uu-linux-hybrid-host-*/lease`。容器版检查 hostd 日志，保留 `/run/uu-linux-hybrid-listener/.state`，按原配置重启 hostd 让它恢复。勿直接删除租约或清空整张路由表。真实 systemd 验收还需在一次性环境模拟清理失败，确认租约留存、卸载中止及恢复后重试成功。

@@ -19,28 +19,69 @@ trap cleanup EXIT
     test -z "$found" || { echo "$found" >&2; exit 1; }
     found=$(find /usr/local /opt /var/lib/uu-linux-hybrid \( -iname "*.exe" -o -iname "*.dll" \) -print)
     test -z "$found" || { echo "$found" >&2; exit 1; }
-    /usr/local/share/uu-linux-hybrid/host/uu-linux-hybrid-hostd --version
+    /usr/local/libexec/uu-linux-hybrid-hostd --version
+    test ! -e /usr/local/share/uu-linux-hybrid/host
+    set -- /opt/uu-linux-hybrid/*.yaml
+    test "$#" -eq 3
 '
-"$runtime" run --rm --network none "$image" helper export >"$tmp/helper.sh"
-bash -n "$tmp/helper.sh"
-cmp packaging/helper <(sed -n "/^    cat .*END_HELPER'/,/^END_HELPER$/p" "$tmp/helper.sh" | sed '1d;$d')
-sed -n "/^    cat .*END_ARCHIVE'/,/^END_ARCHIVE$/p" "$tmp/helper.sh" | sed '1d;$d' | base64 -d >"$tmp/host.tar.gz"
-tar -tzf "$tmp/host.tar.gz" | grep -Fx uu-linux-hybrid-hostd
-
 cid=$("$runtime" run -d --network none "$image")
 for n in {1..15}; do
-    if "$runtime" exec "$cid" uu-linux-hybrid-health >/dev/null 2>&1; then break; fi
+    if "$runtime" exec "$cid" uu-linux-hybrid-controld --healthcheck >/dev/null 2>&1; then break; fi
     sleep 1
 done
-"$runtime" exec "$cid" uu-linux-hybrid-health
+"$runtime" exec "$cid" uu-linux-hybrid-controld --healthcheck
 [[ $("$runtime" exec "$cid" readlink /proc/1/exe) == /usr/local/bin/uu-linux-hybrid-controld ]]
 if [[ -n ${GITHUB_SHA:-} ]]; then
     "$runtime" exec "$cid" curl --noproxy '*' -fsS -H 'x-uu-linux-hybrid: 1' \
         http://127.0.0.1:8787/api/settings |
         python3 -c 'import json, os, sys; sys.exit(json.load(sys.stdin)["build"]["commit"] != os.environ["GITHUB_SHA"])'
 fi
-for file in compose*.yaml; do
+for file in compose/compose.*.yaml compose/.env.example compose/config.toml.example; do
+    file=${file##*/}
     "$runtime" cp "$cid:/opt/uu-linux-hybrid/$file" "$tmp/$file"
-    cmp "$file" "$tmp/$file"
+    cmp "compose/$file" "$tmp/$file"
 done
+# Render exported files without starting a privileged service on the CI host.
+if [[ $runtime == docker ]]; then
+    export UU_CONTAINER_UID=1021 UU_CONTAINER_GID=1022 UU_LISTEN=127.0.0.1:9876
+    for mode in docker podman podman.rootful; do
+        docker compose -f "$tmp/compose.$mode.yaml" config --format json >"$tmp/$mode.json"
+    done
+    python3 - "$tmp" <<'PY'
+import json, sys
+from pathlib import Path
+
+def services(mode):
+    return json.loads((Path(sys.argv[1]) / f"{mode}.json").read_text())["services"]
+
+docker = services("docker")
+assert set(docker) == {"hostd", "uu-linux-hybrid"}
+host, app = docker["hostd"], docker["uu-linux-hybrid"]
+assert services("podman.rootful") == {"hostd": host}
+podman = services("podman")
+assert set(podman) == {"uu-linux-hybrid"}
+rootless = podman["uu-linux-hybrid"]
+assert app["depends_on"]["hostd"]["condition"] == "service_healthy"
+for service in (host, app, rootless):
+    assert not service.get("privileged") and not service.get("build")
+    assert service["cap_drop"] == ["ALL"]
+    assert service["network_mode"] == service["pid"] == "host"
+    assert service["image"] == host["image"]
+for controller in (app, rootless):
+    assert not controller.get("cap_add") and not controller.get("profiles")
+    assert controller["environment"] == {"UU_LISTEN": "127.0.0.1:9876"}
+    assert [d["source"] for d in controller["devices"]] == ["/dev/net/tun"]
+    assert any(v["source"] == "/run/uu-linux-hybrid-listener" and v["read_only"] for v in controller["volumes"])
+host_options = {"no-new-privileges:true", "apparmor=unconfined"}
+assert set(host["security_opt"]) == host_options
+assert set(app["security_opt"]) == host_options | {"seccomp=unconfined", "systempaths=unconfined"}
+assert set(rootless["security_opt"]) == {"no-new-privileges:true", "unmask=/proc/sys"}
+assert rootless["userns_mode"] == "keep-id:uid=1000,gid=1000"
+assert host["entrypoint"] == ["/usr/local/libexec/uu-linux-hybrid-hostd"]
+assert host["user"] == "0:1022" and host["command"] == ["listen", "1021"]
+assert host["read_only"] and host["cgroup"] == "host" and not host.get("devices")
+assert set(host["cap_add"]) == {"NET_ADMIN", "SYS_PTRACE"}
+assert app["user"] == "1021:1022"
+PY
+fi
 echo 'Image smoke tests passed'

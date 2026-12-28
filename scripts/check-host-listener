@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""Exercise the real hostd listener as namespace root, never host root."""
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import signal
+import socket
+import stat
+import subprocess as sp
+import sys
+import time
+
+lab = runpy.run_path(str(Path(__file__).with_name("check-host-recovery")))
+fixture = lab["fixture"]
+directory = Path("/run/uu-linux-hybrid-listener")
+endpoint = directory / "control.sock"
+state = directory / ".state"
+lease = state / "lease"
+
+
+def wait_for(condition):
+    deadline = time.monotonic() + 4
+    while not condition():
+        if time.monotonic() > deadline:
+            raise TimeoutError(condition)
+        time.sleep(.025)
+
+
+@contextmanager
+def as_user(uid=1000):
+    os.setegid(1000)
+    os.seteuid(uid)
+    try:
+        yield
+    finally:
+        os.seteuid(0)
+        os.setegid(0)
+
+
+@contextmanager
+def connection(uid=1000):
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(3)
+        with as_user(uid):
+            client.connect(str(endpoint))
+        with client.makefile("rwb", buffering=0) as stream:
+            yield stream
+
+
+def ping():
+    with connection() as stream:
+        stream.write(b'{"type":"ping"}\n')
+        assert json.loads(stream.readline()) == {"type": "pong"}
+
+
+def refused(request, uid=1000):
+    with connection(uid) as stream:
+        try:
+            stream.write(request)
+            assert not stream.readline()
+        except (ConnectionResetError, BrokenPipeError):
+            pass
+
+
+def listener(binary, uid=1000):
+    return ["setpriv", "--regid=1000", "--clear-groups", "--no-new-privs",
+            "--bounding-set=-all,+net_admin,+sys_ptrace", binary, "listen", str(uid)]
+
+
+def start(binary):
+    # A stale container resolver must never override the current host settings.
+    server = sp.Popen(["unshare", "-m", "sh", "-ec", """
+        mount -t tmpfs tmpfs /etc
+        echo nameserver 192.0.2.3 > /etc/resolv.conf
+        exec "$@"
+    """, "sh", *listener(binary)], stderr=sp.PIPE)
+
+    def ready():
+        if server.poll() is not None:
+            raise RuntimeError(server.stderr.read().decode())
+        try:
+            ping()
+            return True
+        except (FileNotFoundError, ConnectionRefusedError):
+            return False
+    wait_for(ready)
+    info = endpoint.stat()
+    assert (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == (0, 1000, 0o660)
+    assert stat.S_IMODE(state.stat().st_mode) == 0o700
+    return server
+
+
+def rejected(command):
+    result = sp.run(command, timeout=3, stderr=sp.PIPE)
+    assert result.returncode > 0, result
+
+
+def native_conflict(binary, request):
+    # Simulate a systemd connection with an entirely different /run.
+    with as_user():
+        client, server = socket.socketpair()
+    with client, server:
+        client.sendall(request)
+        env = dict(os.environ, RUNTIME_DIRECTORY="/run/uu-linux-hybrid-host-native")
+        result = sp.run(["unshare", "-m", "sh", "-ec", """
+            mount -t tmpfs -o mode=755 tmpfs /run
+            echo nameserver 192.0.2.2 > /run/resolver
+            mkdir -m 700 "$RUNTIME_DIRECTORY"
+            exec "$1" serve
+        """, "sh", binary], stdin=server, stdout=server, stderr=sp.PIPE, env=env, timeout=3)
+        assert result.returncode > 0 and b"AddrInUse" in result.stderr, result
+
+
+def only_child(server):
+    children = Path(f"/proc/{server.pid}/task/{server.pid}/children")
+    wait_for(lambda: len(children.read_text().split()) == 1)
+    return int(children.read_text())
+
+
+def session(binary, server, action):
+    with fixture["process"]("setpriv", "--reuid=1000", "--regid=1000", "--clear-groups",
+                            "unshare", "-Urn", sys.executable, "-u", "/run/peer", "peer", "game") as engine, \
+            connection() as stream:
+        fixture["expect"](engine, "ready")
+        request = json.dumps({"type": "open", "pid": engine.pid}).encode() + b"\n"
+        stream.write(request)
+        assert json.loads(stream.readline())["type"] == "link_ready"
+        fixture["expect"](engine, "listening", "uuingress0 198.18.0.2/30 198.18.0.1")
+        stream.write(b'{"type":"activate"}\n')
+        assert json.loads(stream.readline())["type"] == "host_ready"
+        assert lease.exists()
+        ping()
+        if action == "stop":
+            refused(request)
+            native_conflict(binary, request)
+        with as_user():
+            udp, connected, dns = [socket.socket(type=socket.SOCK_DGRAM) for _ in range(3)]
+        with udp, connected, dns:
+            for sock in (udp, connected, dns):
+                sock.settimeout(2)
+            connected.connect(lab["TARGET"])
+            dns.connect(("192.0.2.2", 53))
+            with as_user():
+                lab["paths"](udp, connected, dns, "game")
+            if action == "stop":
+                stream.write(b'{"type":"stop"}\n')
+                assert json.loads(stream.readline())["type"] == "host_stopped"
+            elif action == "disconnect":
+                with socket.fromfd(stream.fileno(), socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                    client.shutdown(socket.SHUT_RDWR)
+            elif action == "child":
+                os.kill(only_child(server), signal.SIGKILL)
+                assert not stream.readline()
+            elif action in ("terminate", "frozen"):
+                if action == "frozen":
+                    pid = only_child(server)
+                    os.kill(pid, signal.SIGSTOP)
+                    wait_for(lambda: "T (stopped)" in Path(f"/proc/{pid}/status").read_text())
+                server.terminate()
+                assert server.wait(timeout=8) == 0
+                assert not endpoint.exists()
+            elif action == "crash":
+                server.kill()
+                assert server.wait(timeout=3) == -signal.SIGKILL
+                assert not stream.readline()
+                assert lease.exists()
+                wait_for(lambda: not sp.check_output(["nft", "list", "tables"]))
+                with as_user():
+                    lab["paths"](udp, connected, dns, "direct")
+                # The old worker is alive. Restart must validate its veth alias and reclaim it.
+                server = start(binary)
+            wait_for(lambda: not lease.exists())
+            with as_user():
+                lab["paths"](udp, connected, dns, "direct")
+    return server
+
+
+def check(binary):
+    for path in ("/etc", "/run"):
+        sp.run(["mount", "-t", "tmpfs", "-o", "mode=755", "tmpfs", path], check=True)
+    # Host DNS can be an absolute symlink. Replace its target after the listener
+    # starts, then replace the symlink itself before the next Open.
+    resolver = Path("/run/resolver")
+    resolver.write_text("nameserver 192.0.2.3\n")
+    Path("/etc/resolv.conf").symlink_to(resolver)
+    shutil.copyfile(fixture["SCRIPT"][-1], "/run/peer")
+    rejected(listener(binary, 0))
+    directory.mkdir()
+    directory.chmod(0o777)
+    rejected(listener(binary))
+    directory.chmod(0o755)
+    endpoint.symlink_to("/etc/resolv.conf")
+    rejected(listener(binary))
+    assert endpoint.is_symlink()
+    endpoint.unlink()
+    lease.write_text("invalid")
+    rejected(listener(binary))
+    assert lease.exists() and not endpoint.exists()
+    lease.unlink()
+    os.mkfifo(lease, 0o600)
+    rejected(listener(binary))
+    lease.unlink()
+    lease.symlink_to("/etc/resolv.conf")
+    rejected(listener(binary))
+    lease.unlink()
+    state.joinpath("lease.pending").write_bytes(b"partial")
+    server = start(binary)
+    assert not any(state.iterdir())
+    rejected(listener(binary))
+    refused(b'{"type":"ping"}\n', uid=1001)
+    refused(b'{"type":"open","pid":1}\n')
+    ping()
+    with fixture["direct_exit"]():
+        before = fixture["network_state"]()
+        for action in ("stop", "disconnect", "child", "crash", "terminate", "frozen"):
+            if action in ("stop", "disconnect"):
+                target = resolver if action == "stop" else Path("/etc/resolv.conf")
+                new = target.with_name("new-resolver")
+                new.write_text("nameserver 192.0.2.2\n")
+                new.replace(target)
+                if action == "disconnect":
+                    resolver.unlink()
+            if action == "frozen":
+                server = start(binary)
+            server = session(binary, server, action)
+            assert fixture["network_state"]() == before, action
+            if action not in ("terminate", "frozen"):
+                ping()
+    print("通过独立监听、同组 UID 隔离、跨挂载互斥、会话停止、子进程异常、监听器强杀重启和卡死回收。")
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        sys.exit("检查需要启用 Python 断言")
+    if len(sys.argv) == 3 and sys.argv[1] == "isolated":
+        if os.getpid() != 1 or any(os.readlink("/proc/self/ns/" + ns) == os.environ["PARENT_" + ns]
+                                   for ns in ("net", "mnt", "user", "pid")):
+            sys.exit("缺少隔离环境")
+        check(sys.argv[2])
+    elif len(sys.argv) <= 2 and os.getuid() != 0:
+        binary = sys.argv[1] if len(sys.argv) == 2 else "target/debug/uu-linux-hybrid-hostd"
+        for ns in ("net", "mnt", "user", "pid"):
+            os.environ["PARENT_" + ns] = os.readlink("/proc/self/ns/" + ns)
+        os.environ["UU_TUN_PARENT_NETNS"] = os.environ["PARENT_net"]
+        sp.run(["timeout", "-k", "2", "35", "unshare", "--map-auto", "-Urnmpf", "--mount-proc",
+                sys.executable, __file__, "isolated", str(Path(binary).resolve())], check=True)
+    else:
+        sys.exit("以普通用户运行 check-host-listener [hostd 路径]")

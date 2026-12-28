@@ -9,12 +9,12 @@
 | 功能边界、模块职责 | [项目与架构](docs/project.md) |
 | Wine、DLL、ABI、协议 | [研究记录](docs/research.md) |
 | 网络回滚、联测、交接 | [验证与交接](docs/verification.md) |
-| 容器、hostd 安装与卸载 | [容器部署](docs/container.md) |
+| 容器部署与旧版清理 | [容器部署](compose/README.md) |
 | 原生配置、构建与安装 | [原生配置](docs/configuration.md)、[手动构建安装](docs/manual-install.md) |
 
 当前任务以用户指定的目标为准。调查协议兼容差异时按 [运行对照流程](docs/verification.md#官方运行基准) 组织实验。协议改动要有可辨别的运行差异，缺少人工操作或参考环境时直接报告。
 
-- 以用户明确的阶段目标为准。用户要求暂停时停止联测和实现，讨论后再恢复。本项目委派执行子任务时按用户约定使用 GPT-6.2 Sol、low 推理强度。
+- 以用户明确的阶段目标为准。用户要求暂停时停止联测和实现，讨论后再恢复。
 - 优先复用官方协议库。修改控制行为前，核对对应版本的二进制、配置或运行记录。把推测、离线验证和真实节点验收写清楚。
 - 只走正常登录与授权流程。禁止绕过校验、恶意攻击和漏洞利用。先用合成数据和回环服务验证，再针对具体差异做最少量线上测试。复用已保存的会话，禁止循环发码、批量试节点或反复重登。
 - 日志记录阶段、结果码和脱敏原因。手机号、验证码、令牌、节点密码及含凭据的原始报文均不得进入日志、提交或交接文档。
@@ -26,10 +26,10 @@
 
 - 项目通过 GHCR 滚动发布 latest。只维护现行配置、接口和数据格式，删除淘汰的入口与文档，不新增旧名称别名、迁移分支或历史默认值。已安装的组件、凭据、密钥和系统服务属于用户，清理源码不意味着可以删除用户数据。
 - 面向单用户 Linux 桌面。Vue 3、TypeScript 和 Naive UI 由 Vite 打包，Rust 嵌入资源并提供 REST 与 SSE。运行时无需 Node.js、数据库或独立网页服务。网络能力留在宿主辅助服务，不能为省事把整个容器设为 privileged。
-- 修改配置时按 [原生配置](docs/configuration.md) 核对 `crates/controld/src/config.rs`、Dockerfile、Compose 覆盖文件和镜像入口 packaging/container-entrypoint。README 中的两个 YAML 示例须分别与 `compose.yaml`、`compose.full.yaml` 保持一致。镜像内导出文件须可独立使用，分别验证推荐和完整配置，不得隐式触发源码构建。禁止在仓库中保存真实环境变量转储。
+- 修改配置时按[配置说明](docs/configuration.md)核对 `crates/controld/src/config.rs`、Dockerfile 和 `compose/` 下的三份 YAML 与模板。显式环境变量优先于 TOML，其次用默认值。Docker 用 `compose.docker.yaml`，Podman 分开运行 `compose.podman.rootful.yaml` 和 `compose.podman.yaml`。从镜像导出后验证两种组合，检查两份 hostd 定义一致，不得隐式触发源码构建。禁止在仓库中保存真实环境变量转储。
 - 发行版安装布局要支持 `PREFIX` 和 `DESTDIR`，共享现有控制端与辅助服务。普通卸载保留用户配置、组件和账号。优先在真实 Arch 桌面验证安装、升级、卸载、网络回滚，再发布 AUR 源码包与二进制包。两者由 `packaging/arch/build` 一起生成，先看[打包说明](docs/manual-install.md#构建两个-arch-包)。原生软件包由维护者手动触发发布，见[原生发布](docs/release.md)。禁止将 AUR 私钥引入 CI。
 - [验证入口](docs/verification.md) 按风险区分离线测试、隔离环境与真实联测。交接时注明运行中的镜像和宿主辅助程序是否都已更新。已提交源码、已构建镜像和已部署服务是三个不同状态。
-- README 面向初次使用者。运维步骤归入 [容器部署](docs/container.md) 和原生配置。研究记录按当前样本和可复核结论组织，删去被新证据推翻的猜测。已完成的阶段清单、调试流水和临时建议不保留为独立文档。
+- README 面向初次使用者。运维步骤归入 [容器部署](compose/README.md) 和原生配置。研究记录按当前样本和可复核结论组织，删去被新证据推翻的猜测。已完成的阶段清单、调试流水和临时建议不保留为独立文档。
 
 ## 多 agent 接力
 
@@ -40,3 +40,5 @@
 - 长期设计决定写入项目文档，样本地址与实验结论写入研究记录，用户操作入口写入 README。临时路径、账号数据和一次性日志不作为跨 agent 依赖。
 
 Git 提交一次只描述一个目的，标题用动词短句说明变更。仅在需要解释原因时添加正文。
+
+修改 README 标题后，用 `npx --yes markdown-toc@1.2.0 -i README.md --bullets=-` 同步目录。可用 `git config core.hooksPath .githooks` 启用提交前目录检查。

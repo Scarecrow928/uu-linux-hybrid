@@ -8,3 +8,7 @@
 /config/
 /.env
 /rea-*-evidence.json
+/compose/.env
+/compose/data/
+/compose/account.key
+/compose/config.toml

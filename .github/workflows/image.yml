@@ -37,7 +37,7 @@ jobs:
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             -t "$IMAGE" .
 
-      - name: Smoke test without network access
+      - name: Check image and both Compose configurations offline
         run: scripts/check-image "$IMAGE"
 
       - name: Publish tested image

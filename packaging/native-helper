@@ -10,16 +10,10 @@ group=uu-linux-hybrid
 socket=$group-hostd.socket
 unit=$group.service
 check_hostd() {
-    local path manifest=/usr/local/lib/$group/hostd.state
-    if [[ -f $manifest && ! -L $manifest ]]; then
-        fail "检测到容器版 hostd 安装清单 $manifest
-两种安装方式共用同一个系统套接字。请先停止加速。若已安装原生包，用包管理器移除原生包。
-要换成原生版，请再停止容器，用原账号运行容器安装器的 uninstall，然后安装原生版。
-无需删除安装清单或个人数据。详见 https://github.com/Scarecrow928/uu-linux-hybrid/blob/main/docs/container.md#切换安装方式"
-    fi
-    for path in "$manifest" /etc/systemd/system/{"$socket","$group-hostd@.service"}; do
+    local path
+    for path in /usr/local/lib/$group/hostd.state /etc/systemd/system/{"$socket","$group-hostd@.service"}; do
         [[ ! -e $path && ! -L $path ]] || fail "检测到自定义配置或不完整的安装 $path
-请先检查文件归属和 systemctl cat $socket $group-hostd@.service 的输出，勿直接删除。"
+请先检查文件归属和 systemctl cat $socket $group-hostd@.service 的输出。旧版清理见 https://github.com/Scarecrow928/uu-linux-hybrid/tree/main/compose"
     done
 }
 check_hostd
@@ -123,7 +117,7 @@ if $changes; then
     if $needs_sudo; then echo '部分操作需要 sudo 权限。'; fi
     read -r -p '继续执行以上操作？[y/N] ' answer || exit 1
     [[ $answer == [yY] ]] || { echo '已取消。'; exit 0; }
-    # Serialize changes with the container installer, outside the prompt.
+    # Serialize authorization changes with package removal.
     exec 9</usr/local
     flock -n 9 || fail '已有安装或卸载任务，请稍后重试。'
     check_hostd

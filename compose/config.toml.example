@@ -1,0 +1,17 @@
+# 保存为 data/config.toml，按需取消注释。修改后重启控制端。
+# listen = "127.0.0.1:8787"
+
+# 相对路径以配置文件所在目录为准，绝对路径使用容器内路径。
+# components_dir = "components"
+# state_dir = "state"
+# cache_dir = "cache"
+
+# 设为 "disabled" 可关闭登录状态保存。
+# credential_backend = "file"
+# credential_key_path = "account.key"
+# web_password_file = "admin-password"
+
+# Wine 和流量接入
+# wine = "wine"
+# wineserver = "wineserver"
+# host_ingress = "required"

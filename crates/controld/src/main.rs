@@ -57,6 +57,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let journal = Journal::default();
     let startup = journal.begin("服务", "启动与配置", "启动控制端");
     let settings = config::get()?;
+    credentials::prepare_container(settings)?;
     let access = web::Access::new(settings.lan_test, settings.web_password_file.as_deref())?;
     let mut components = components::Components::configured()?;
     let address = settings.listen;

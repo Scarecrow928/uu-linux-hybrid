@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="466" viewBox="0 0 1080 466" role="img" aria-labelledby="title desc">
+  <title id="title">UU Linux Hybrid 架构</title>
+  <desc id="desc">Web UI 通过 controld 访问网易 UU 服务。controld 调用 hostd 配置本机网络，并管理独立的 Wine 进程。匹配的流量通过 TUN 进入官方 DLL，与加速节点双向传输。</desc>
+  <defs>
+    <style>
+      text {
+        font-family: system-ui, "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+        font-size: 19px;
+        fill: #42556c;
+        text-anchor: middle;
+      }
+      .heading { font-size: 21px; font-weight: 700; text-anchor: start }
+      .name { font-size: 24px; font-weight: 700; fill: #112d4c }
+      .control { fill: white; stroke: #82ade9; stroke-width: 2 }
+      .data { fill: white; stroke: #66b5a0; stroke-width: 2 }
+      .link { fill: none; stroke: #2968cb; stroke-width: 3; marker-end: url(#blue) }
+      .flow { fill: none; stroke: #078061; stroke-width: 3; marker-start: url(#green); marker-end: url(#green) }
+    </style>
+    <marker id="blue" markerWidth="5" markerHeight="5" refX="4" refY="2.5" orient="auto-start-reverse">
+      <path d="M0 0 5 2.5 0 5Z" fill="#2968cb"/>
+    </marker>
+    <marker id="green" markerWidth="5" markerHeight="5" refX="4" refY="2.5" orient="auto-start-reverse">
+      <path d="M0 0 5 2.5 0 5Z" fill="#078061"/>
+    </marker>
+  </defs>
+
+  <rect width="1080" height="294" rx="20" fill="#eef5ff"/>
+  <rect y="304" width="1080" height="162" rx="20" fill="#e9f8f2"/>
+  <g>
+    <text class="heading" x="30" y="38" style="fill:#2156a8">控制面</text>
+    <text class="heading" x="30" y="341" style="fill:#07694f">数据面</text>
+  </g>
+
+  <!-- 用户操作和服务请求 -->
+  <g class="control">
+    <rect x="30" y="56" width="270" height="88" rx="14"/>
+    <rect x="405" y="56" width="270" height="88" rx="14"/>
+    <rect x="780" y="56" width="270" height="88" rx="14"/>
+  </g>
+  <path class="link" marker-start="url(#blue)" d="M314 100H391"/>
+  <path class="link" marker-start="url(#blue)" d="M689 100H766"/>
+  <text class="name" x="165" y="93">Web UI</text>
+  <text x="165" y="123">电脑 / 手机浏览器</text>
+  <text class="name" x="540" y="93">controld</text>
+  <text x="540" y="123">账号、选线与会话管理</text>
+  <text class="name" x="915" y="93">网易 UU 服务</text>
+  <text x="915" y="123">登录、授权与节点查询</text>
+
+  <!-- hostd 配置网络，controld 单独管理 Wine -->
+  <path class="link" d="M480 145V158Q480 166 472 166H416Q408 166 408 174V184"/>
+  <rect x="296" y="190" width="224" height="84" rx="14" fill="#fff7e7" stroke="#d89732" stroke-width="2"/>
+  <text class="name" x="408" y="225">hostd</text>
+  <text x="408" y="254">进程识别与网络配置</text>
+  <path class="link" stroke-dasharray="7 5" d="M408 275V351"/>
+  <path class="link" stroke-dasharray="7 5" d="M600 145V158Q600 166 608 166H664Q672 166 672 174V351"/>
+  <text x="692" y="239" style="text-anchor:start;fill:#2156a8">启动 / 停止引擎</text>
+
+  <!-- 只有匹配的流量进入加速链路 -->
+  <g class="data">
+    <rect x="28" y="358" width="224" height="86" rx="14"/>
+    <rect x="296" y="358" width="224" height="86" rx="14"/>
+    <rect x="560" y="358" width="224" height="86" rx="14"/>
+    <rect x="828" y="358" width="224" height="86" rx="14"/>
+  </g>
+  <path class="flow" d="M258 401H290"/>
+  <path class="flow" d="M526 401H554"/>
+  <path class="flow" d="M790 401H822"/>
+  <text class="name" x="140" y="394">本机应用</text>
+  <text x="140" y="424">游戏 / 浏览器</text>
+  <text class="name" x="408" y="394">TUN / 策略路由</text>
+  <text x="408" y="424">cgroup / DNS 分流</text>
+  <text class="name" x="672" y="394">Wine 独立进程</text>
+  <text x="672" y="424">加载官方网络 DLL</text>
+  <text class="name" x="940" y="410">网易 UU 加速节点</text>
+</svg>

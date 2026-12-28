@@ -3,46 +3,16 @@ use crate::discovery::{Discovery, Groups};
 
 use std::time::{Duration, Instant};
 
-pub(super) struct GameRoutes {
-    uid: u32,
+pub(super) struct GameRoutes<'a> {
+    routes: &'a routes::Routes,
     discovery: Discovery,
-    firewall: String,
-    mark: String,
     sampler: Option<traffic::Sampler>,
     groups: Groups,
     next: Instant,
     status: Option<Routing>,
 }
 
-fn table(id: u32) -> String {
-    (3_000_000_000u64 + (id as u64 % 1_000_000_000)).to_string()
-}
-fn mark(id: u32) -> String {
-    (0x55000000 | (id & 0xffffff)).to_string()
-}
-fn firewall(id: u32) -> String {
-    format!("uu_linux_hybrid_game_{id}")
-}
-
-fn policy_rule(action: &str, id: u32) -> io::Result<()> {
-    let table = table(id);
-    let mark = mark(id);
-    let args = [
-        "rule", action, "pref", "16000", "fwmark", &mark, "lookup", &table, "protocol", "242",
-    ];
-    if action == "del" {
-        PolicyRoutes::delete_rule(&table, &args)
-    } else {
-        ip(&args)
-    }
-}
-
-pub(super) fn cleanup(id: u32) -> io::Result<()> {
-    let firewall = DnsRedirect::remove(&firewall(id));
-    firewall.and(policy_rule("del", id))
-}
-
-impl GameRoutes {
+impl<'a> GameRoutes<'a> {
     pub(super) fn watch_fd(&self) -> i32 {
         self.discovery.watch.as_ref().map_or(-1, AsRawFd::as_raw_fd)
     }
@@ -55,10 +25,9 @@ impl GameRoutes {
     }
 
     pub(super) fn start(
-        id: u32,
         uid: u32,
         targets: protocol::Targets,
-        link: &HostLink,
+        routes: &'a routes::Routes,
         fixture: bool,
     ) -> io::Result<Self> {
         let owner = if fixture {
@@ -73,32 +42,21 @@ impl GameRoutes {
         let root = PathBuf::from(format!(
             "user.slice/user-{owner}.slice/user@{owner}.service/app.slice"
         ));
-        let table = table(id);
         let mut game = Self {
-            uid,
-            firewall: firewall(id),
-            mark: mark(id),
+            routes,
             discovery: Discovery::new(uid, root, targets)?,
             sampler: None,
             groups: Groups::new(),
             next: Instant::now(),
             status: None,
         };
-        fs::write(
-            format!("/proc/sys/net/ipv4/conf/{}/rp_filter", link.name),
-            "2",
-        )?;
-        ip(&[
-            "route", "add", "default", "via", PEER, "dev", &link.name, "table", &table,
-        ])?;
-        policy_rule("add", id)?;
         game.refresh()?;
         Ok(game)
     }
 
     pub(super) fn refresh(&mut self) -> io::Result<()> {
         if let (Some(sampler), Some(status)) = (&mut self.sampler, self.status.as_ref()) {
-            sampler.tick(&self.firewall, status.revision);
+            sampler.tick(&self.routes.firewall, status.revision);
         }
         if Instant::now() < self.next {
             return Ok(());
@@ -113,7 +71,7 @@ impl GameRoutes {
         if self.groups != groups {
             self.sampler = None;
             let config = self.rules(&groups);
-            if nft(&config).is_err()
+            if self.routes.apply(&config).is_err()
                 || (matches!(
                     source,
                     Some(protocol::Source::Manual | protocol::Source::Process)
@@ -122,7 +80,7 @@ impl GameRoutes {
                     .any(|(path, &inode)| !discovery::same_group(path, inode)))
             {
                 // A failed transaction leaves old rules. A reused path may name a new group.
-                DnsRedirect::remove(&self.firewall)?;
+                self.routes.apply(&self.routes.flush_game_rules())?;
                 groups.clear();
                 state = State::Unsupported;
                 source = None;
@@ -216,21 +174,14 @@ impl GameRoutes {
     }
 
     fn rules(&self, groups: &Groups) -> String {
-        let table = &self.firewall;
-        let mut config = format!("add table inet {table}\ndelete table inet {table}\n");
+        let table = &self.routes.firewall;
+        let mut config = self.routes.flush_game_rules();
         if groups.is_empty() {
             return config;
         }
-        writeln!(config,r#"table inet {table} {{
- chain hits {{
-  counter meta mark set {}
- }}
- chain out {{
-  type route hook output priority mangle; policy accept;
-  meta skuid != {} return
-  meta mark != 0 return
-  fib daddr type != unicast return
-  ip daddr {{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 }} return"#, self.mark,self.uid).unwrap();
+        writeln!(config,r#"add rule inet {table} hits counter meta mark set {}
+add rule inet {table} game fib daddr type != unicast return
+add rule inet {table} game ip daddr {{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 }} return"#, self.routes.mark()).unwrap();
         // nft resolves each path to a cgroup ID when installing the transaction.
         let mut levels = std::collections::BTreeMap::<usize, Vec<String>>::new();
         for path in groups.keys() {
@@ -245,9 +196,8 @@ impl GameRoutes {
             } else {
                 format!("{{ {} }}", paths.join(", "))
             };
-            writeln!(config,"  ip protocol {{ tcp, udp }} th dport != 53 socket cgroupv2 level {level} {selector} goto hits").unwrap();
+            writeln!(config,"add rule inet {table} game ip protocol {{ tcp, udp }} th dport != 53 socket cgroupv2 level {level} {selector} goto hits").unwrap();
         }
-        config.push_str(" }\n}\n");
         config
     }
 }

@@ -1,0 +1,27 @@
+# 先启动 compose.podman.rootful.yaml 中的 hostd，再以普通用户启动此服务。
+x-podman:
+  in_pod: false
+
+services:
+  uu-linux-hybrid:
+    image: ${UU_CONTAINER_IMAGE:-ghcr.io/scarecrow928/uu-linux-hybrid:latest}
+    network_mode: host  # 网页和连通性检测使用宿主机网络
+    pid: host           # 与 hostd 使用相同的进程编号
+    # 宿主机上的文件归当前用户所有，容器内映射为 1000:1000
+    userns_mode: keep-id:uid=1000,gid=1000
+    cap_drop: [ALL]     # 控制端不需要额外能力
+    security_opt:
+      - no-new-privileges:true  # 禁止执行新程序时提权
+      - unmask=/proc/sys        # 允许工作进程在隔离网络中设置转发参数
+    devices: [/dev/net/tun:/dev/net/tun]  # 在隔离网络里创建 TUN
+    environment:
+      UU_LISTEN: "${UU_LISTEN:-}"
+    volumes:
+      - ${UU_CONTAINER_DATA:-./data}:/var/lib/uu-linux-hybrid
+      # 单独挂载密钥时，在 config.toml 指定 credential_key_path
+      # - ./account.key:/run/secrets/uu-linux-hybrid-key:ro
+      - /etc/machine-id:/etc/machine-id:ro  # 保持设备标识稳定
+      # 只读挂载通信目录，防止控制端替换套接字
+      - /run/uu-linux-hybrid-listener:/run/uu-linux-hybrid-host:ro
+    healthcheck: { test: [CMD, uu-linux-hybrid-controld, --healthcheck] }
+    stop_grace_period: 30s

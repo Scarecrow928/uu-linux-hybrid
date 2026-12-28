@@ -1,8 +1,13 @@
-# 原生配置与数据位置
+# 配置与数据位置
 
-[手动构建安装](manual-install.md) · [容器部署](container.md)
+[手动构建安装](manual-install.md) · [容器部署](../compose/README.md)
 
-默认读取 `$XDG_CONFIG_HOME/uu-linux-hybrid/config.toml`，未设置 XDG 配置目录时使用 `~/.config`。用 `UU_CONFIG` 指定其他文件。环境变量覆盖 TOML，表中路径在 XDG 变量未设置时使用 Linux 用户目录默认值。TOML 中的数据相对路径以配置文件所在目录为基准，环境变量的相对路径以启动目录为基准。Wine 命令名可通过 PATH 查找。
+同一项设置按 **显式环境变量 → TOML → 默认值** 的顺序取值。大多数设置只需改 TOML，重启控制端即可。
+
+- 原生版读取 `$XDG_CONFIG_HOME/uu-linux-hybrid/config.toml`，未设置 XDG 配置目录时使用 `~/.config`。下表列出原生版默认值。
+- 容器版默认读取 `./data/config.toml`，可以从[示例](../compose/config.toml.example)开始。Compose 的 `.env` 用来指定镜像、桌面账号 UID/GID 和宿主数据目录。只有显式填写的 `UU_LISTEN` 会传给控制端覆盖 TOML，留空或注释掉即可恢复 TOML 设置。其他程序环境变量如需覆盖，请写在控制端的 `environment` 中。
+
+可以用环境变量 `UU_CONFIG` 指定其他文件。TOML 中的数据相对路径以配置文件所在目录为基准，环境变量的相对路径以启动目录为基准。Wine 命令名可通过 PATH 查找。
 
 默认在本机开放手机号登录、会话恢复、加速和组件更新。非回环监听或开启局域网测试模式时，这些功能均不可用。远程管理建议通过 SSH 转发访问本机控制页。
 
@@ -14,7 +19,7 @@
 | --- | --- | --- |
 | `listen` | `UU_LISTEN` | `127.0.0.1:8787` |
 | `components_dir` | `UU_COMPONENTS_DIR` | `$XDG_DATA_HOME/uu-linux-hybrid/components` |
-| 仅环境变量 | `UU_STATE_DIR` | `$XDG_STATE_HOME/uu-linux-hybrid`，保存最近游戏和默认凭据 |
+| `state_dir` | `UU_STATE_DIR` | `$XDG_STATE_HOME/uu-linux-hybrid`，保存最近游戏和默认凭据 |
 | `cache_dir` | `UU_CACHE_DIR` | `$XDG_CACHE_HOME/uu-linux-hybrid` |
 | `install_temp_dir` | `UU_INSTALL_TEMP_DIR` | 系统临时目录下的 `uu-linux-hybrid-<UID>` |
 | `wine`、`wineserver` | `UU_WINE`、`UU_WINESERVER` | PATH 中的命令。指定 Wine 路径时默认使用同目录的 wineserver |
@@ -23,10 +28,9 @@
 | `credential_backend` | `UU_CREDENTIAL_BACKEND` | `systemd`，也可用 `file` 或 `disabled` |
 | `credential_key_path` | `UU_CREDENTIAL_KEY_PATH` | `file` 后端需要独立密钥文件，由运行用户持有且仅该用户可访问。可用 `(umask 077; set -C; openssl rand 32 > /path/to/key)` 生成 |
 | `web_password_file` | `UU_WEB_PASSWORD_FILE` | 常规回环监听可选，非回环监听或局域网测试模式必填。文件由运行用户持有且仅该用户可访问 |
-| 仅环境变量 | `UU_LAN_TEST` | 默认关闭。设为 `1` 仅用于局域网测试，默认监听 `0.0.0.0:8787`。即使显式绑定回环地址，仍要求网页密码，并禁用账号、加速和网页组件更新接口 |
-| 仅环境变量 | `UU_HOST_INGRESS` | 直接运行时自动检测，`1` 要求宿主接入，`0` 仅使用隔离网络。原生用户单元与容器默认 `1` |
-| 仅环境变量 | `UU_HOST_GID` | 直连宿主服务的容器指定宿主授权组 GID。原生默认按 `uu-linux-hybrid` 组名查询 |
-| `host_relay_socket` | `UU_HOST_RELAY_SOCKET` | 可选。rootless Podman 使用普通用户的 systemd 中继套接字 |
+| `lan_test` | `UU_LAN_TEST` | 默认关闭。设为 `true`（环境变量用 `1`） 仅用于局域网测试，默认监听 `0.0.0.0:8787`。即使显式绑定回环地址，仍要求网页密码，并禁用账号、加速和网页组件更新接口 |
+| `host_ingress` | `UU_HOST_INGRESS` | `"auto"` 自动检测，`"required"` 要求宿主接入，`"disabled"` 仅使用隔离网络。环境变量用 `1` 要求接入、`0` 禁用。直接运行默认自动检测，容器默认要求接入，原生用户单元显式设置 `UU_HOST_INGRESS=1` |
+| `host_gid` | `UU_HOST_GID` | 可选的套接字 GID。原生版按 `uu-linux-hybrid` 组名查询，容器使用控制端进程的有效 GID，Podman keep-id 下为 1000。一般无需填写 |
 
 ## 最近加速与缓存
 
@@ -63,4 +67,8 @@
 
 原生默认用 `systemd-creds --user` 保存会话，需要 systemd 256 或更高版本。未设置 XDG 变量时，数据、状态和缓存分别位于 `~/.local/share`、`~/.local/state`、`~/.cache` 下的 `uu-linux-hybrid` 目录。加密失败时本次登录只在内存中有效。选择 `disabled` 不保存登录。请将账号凭据、加密密钥和网页管理密码分别存放在独立文件中。
 
-容器的路径和默认值见[容器部署](container.md)。镜像和 Compose 已设置的环境变量优先于挂载的 TOML。
+## 容器数据
+
+[容器部署](../compose/README.md)默认将 `./data` 挂到 `/var/lib/uu-linux-hybrid`。其中 `components/` 保存组件，`cache/` 保存 Wine 前缀和图片，`state/` 保存最近游戏及加密登录信息。镜像默认使用文件凭据，首次启动生成 `data/account.key`。已有登录密文但密钥丢失时，请恢复原密钥。
+
+要单独保管密钥，先停用容器，将已有的 `account.key` 移到 Compose 文件所在目录，确保它归桌面用户持有、权限为 0600、长度为 32 字节。取消控制端 YAML 中密钥挂载的注释，在 `data/config.toml` 中设置 `credential_key_path = "/run/secrets/uu-linux-hybrid-key"`，再重建控制端。

@@ -42,16 +42,6 @@ enum Mode<'a> {
     HostFixtureRoute,
 }
 
-fn ip_route(address: std::net::Ipv4Addr) -> io::Result<String> {
-    let route = Command::new("/usr/sbin/ip")
-        .args(["route", "get", &address.to_string()])
-        .output()?;
-    if !route.status.success() {
-        return Err(io::Error::other(format!("无法确认 {address} 的数据路由")));
-    }
-    Ok(String::from_utf8_lossy(&route.stdout).into_owned())
-}
-
 pub struct Namespace {
     component_build: i32,
     pub targets: uu_linux_hybrid_hostd::protocol::Targets,
@@ -321,6 +311,16 @@ impl Namespace {
             .ok_or_else(|| io::Error::other("无法取得当前会话的 TUN 收发计数"))
     }
 
+    // Route selection happens in nft output, after the initial FIB lookup.
+    fn mapped(&mut self, address: std::net::Ipv4Addr) -> io::Result<bool> {
+        match self.request(Request::CheckMapping { address })? {
+            Event::Mapping { mapped } => Ok(mapped),
+            _ => Err(io::Error::other(
+                "无法确认宿主 DNS 映射，请同步更新控制端和 hostd。",
+            )),
+        }
+    }
+
     fn verify_host(
         &mut self,
         host: &str,
@@ -383,11 +383,7 @@ impl Namespace {
                 output.status
             )));
         };
-        let link = format!("uuin{:x}", self.worker.id());
-        let routed = ip_route(address)?
-            .split_whitespace()
-            .any(|part| part == link);
-        if !routed {
+        if !self.mapped(address)? {
             return Err(io::Error::other(
                 "宿主机请求未进入当前加速路由。请检查域名规则、DNS 和已有连接。",
             ));

@@ -38,7 +38,7 @@ Rust 管理服务负责账号与会话恢复、游戏目录、区服与节点选
 | [Rust 隔离测试](../crates/controld/src/control/tests/)、[Wine 测试程序](../engine/tests/) | 模拟进程节点授权、透明收发和退出回收。仅测试时编译，不作为产品入口 |
 | [`src/wine/abi.rs`](../crates/controld/src/wine/abi.rs) | 检查 PE 接口，分别核对两种引擎的归一化 ABI 指纹 |
 | `src/tun.rs`、`src/host_dns.rs`、`src/host_link.rs` | 隔离工作进程的流量交接、DNS 网关和辅助服务连接 |
-| `crates/hostd/src/{main,lib,protocol,dns}.rs`、`packaging/` | 宿主服务、会话消息、网络租约、DNS、回滚和 systemd 单元 |
+| `crates/hostd/src/{main,lib,protocol,dns,routes}.rs`、`packaging/` | 宿主服务、会话消息、网络租约、DNS、回滚和 systemd 单元 |
 | `crates/hostd/src/{discovery,game_routes,traffic}.rs` | 识别现有游戏分组、更新策略路由和统计出站流量 |
 | `src/diagnostics.rs`、`src/journal.rs`、`src/route/probe.rs`、`src/tun/fixture.rs` | 自检、脱敏日志与 Steam 连通性验收 |
 
@@ -84,17 +84,30 @@ Rust 管理服务负责账号与会话恢复、游戏目录、区服与节点选
 
 ## 交付布局
 
-[Makefile](../Makefile) 将构建与文件安装分开。原生安装通过全局用户单元链接和 `ConditionGroup` 按授权组自启控制端。系统套接字按连接启动 hostd。卸载软件包前先停止服务并回滚网络，个人数据由用户选择是否清理。容器镜像从同一套暂存产物中提取程序及宿主单元，再打包容器专用的用户中继和安装脚本。路径及打包变量见[手动构建安装](manual-install.md)。
+[Makefile](../Makefile) 将构建与文件安装分开。原生安装通过全局用户单元链接和 `ConditionGroup` 按授权组自启控制端。系统套接字按连接启动 hostd。卸载软件包前先停止服务并回滚网络，个人数据由用户选择是否清理。容器镜像只打包两份可执行文件、运行依赖、入口和 Compose 配置。路径及打包变量见[手动构建安装](manual-install.md)。镜像通过 `UU_CONTAINER_ROOT` 指定容器内数据目录。控制端和健康检查共用 Rust 配置读取逻辑，容器的默认设置可由卷内 `config.toml` 覆盖。
 
-Rootless Podman 直接运行 Compose。keep-id 将宿主用户映射到镜像的 1000:1000，宿主侧仍以调用用户身份访问中继。镜像入口负责首次生成文件密钥，通过同目录临时文件和硬链接避免覆盖已有密钥。已有密文但缺少密钥时停止启动。独立挂载的密钥只读。
+Podman 控制端以普通用户运行，keep-id 将桌面用户映射到容器内的 1000:1000，宿主侧仍以调用用户身份连接 hostd。控制端按最终配置首次生成文件密钥，通过同目录临时文件和硬链接避免覆盖已有密钥。已有密文但缺少密钥时停止启动。独立挂载的密钥只读。
 
 ## 网络权限与停机
 
-网页和 Wine 以普通用户运行。宿主 systemd 套接字按连接启动辅助服务。系统套接字由 root 和 `uu-linux-hybrid` 组持有，权限 0660。原生控制端核对 root 对端，Rootless Podman 核对当前 UID 的私有中继。自动模式仅在系统套接字缺失时进入隔离模式，权限异常会阻止接入。宿主服务核对对端 UID、工作进程归属及独立网络命名空间，固定命名空间文件描述符，用 pidfd 监测退出。宿主一次只允许一个接入会话。
+网页和 Wine 以普通用户运行。原生版的 systemd 套接字由 root 和 `uu-linux-hybrid` 组持有，权限 0660。原生控制端核对 root 对端。自动模式仅在系统套接字缺失时进入隔离模式，权限异常会阻止接入。宿主服务核对对端 UID、工作进程归属及独立网络命名空间，固定命名空间文件描述符，用 pidfd 监测退出。宿主一次只允许一个接入会话。
 
-选定路由节点后，控制端从游戏规则和该节点的 `sni_ip` 构造 [SniConfig](../crates/controld/src/acceleration/sni.rs)。Wine 加载器将域名规则、默认中继和端口交给官方 DLL。隔离出口从同一份配置提取允许连接的中继，宿主 DNS 仅在引擎返回有效映射后添加目标路由。
+选定路由节点后，控制端从游戏规则和该节点的 `sni_ip` 构造 [SniConfig](../crates/controld/src/acceleration/sni.rs)。Wine 加载器将域名规则、默认中继和端口交给官方 DLL。隔离出口从同一份配置提取允许连接的中继，宿主 DNS 收到有效的引擎映射后，先将目标写入当前租约的 nftables 地址集合，写入成功才向应用返回地址。
 
-控制端的会话线程独占与 hostd 的连接。启动、应用分组预览、绑定、恢复自动和停止共用[按行分隔的 JSON 消息](../crates/hostd/src/protocol.rs)，单条最多 32 KiB。状态与采样可在应答前到达。分组选择失败只拒绝本次操作。容器和原生版使用同一宿主协议，升级时需[同步更新两端](container.md#更新和卸载)。
+控制端的会话线程独占与 hostd 的连接。启动、应用分组预览、绑定、恢复自动和停止共用[按行分隔的 JSON 消息](../crates/hostd/src/protocol.rs)，单条最多 32 KiB。状态与采样可在应答前到达。分组选择失败只拒绝本次操作。容器和原生版使用同一宿主协议，升级时需[同步更新两端](../compose/README.md#更新和卸载)。
+
+### hostd 的两种启动方式
+
+- 原生安装由 systemd 监听，每条连接启动一个 `hostd serve`，退出后调用 `hostd cleanup`。
+- [独立监听器](../crates/hostd/src/listener.rs)用于[双容器部署](../compose/README.md)。以 root 和控制端的非 root 组运行 `hostd listen <宿主用户 UID>`，只保留 NET_ADMIN 和 SYS_PTRACE。只接受该 UID 的连接，每条仍启动一个 `serve`。最多同时保留 8 条连接，允许加速期间自检。
+
+每次 Open 时，原生服务直接读取 `/etc/resolv.conf`，容器服务以宿主 PID 1 的根目录为起点，使用 `openat2` 在宿主内解析同一路径及其符号链接。新会话会看到替换后的 DNS 配置，不持有单文件挂载。
+
+独立监听使用 root 持有、权限 0755 的 `/run/uu-linux-hybrid-listener`。控制端把这个目录只读挂到 `/run/uu-linux-hybrid-host`，默认以有效 GID 校验套接字所属组。目录中的 `control.sock` 权限为 0660，私有租约放在 0700 的 `.state`。重建时需保留目录，不能只挂套接字文件。
+
+Docker 直连时控制端核对服务端 UID 0。Rootless Podman 的 keep-id 把宿主 root 和其他未映射用户显示为相同 UID。直连时除套接字和目录权限外，[控制端](../crates/controld/src/host_link.rs)在发送 Ping 或 Open 前还检查对端 GID、宿主初始用户命名空间和有效的 NET_ADMIN、SYS_PTRACE 能力。无法核实则拒绝连接。监听器从宿主视角检查客户端真实 UID。
+
+目录锁防止同目录重复监听。两种启动方式都用同名抽象 Unix 套接字独占网络租约，锁的范围是网络命名空间，与容器是否共享 `/run` 无关。独立监听器先恢复旧租约再接收连接，恢复失败则保留现场并退出。停止时先撤下套接字，给子进程共 6 秒退出，超时强杀并按租约补清理。监听器被强杀时内核向子进程发送 SIGKILL。
 
 ### 游戏分流
 
@@ -115,10 +128,12 @@ Rootless Podman 直接运行 Compose。keep-id 将宿主用户映射到镜像的
 
 每秒复核一次，Steam 目录变化时提前检查。按路径和 inode 比较分组集合，集合变化时按层更新 nftables 规则。游戏退出不停止引擎和 DNS。规则替换失败时撤销旧游戏规则，无法确认清理成功则回滚整个租约。
 
-新增规则按 UID 和套接字 cgroup 匹配 IPv4 TCP/UDP，跳过已有标记、DNS、非单播、常见私网和控制地址。已有 DNS 路由优先。游戏规则使用独立标记和策略表，经同一 veth 与 TUN 转发。工作进程优先本地投递，只允许经源地址转换的应答从 TUN 转回宿主。网页展示的分组表示规则已安装，实际出站命中需查看流量统计。hostd 在分组变化时报告总数和最多 32 个末级单元名，不传分组路径或命令行。长名称可展开查看原文，展示上限不限制实际分流数量。发现 scope 前的首包、已建立连接、Steam 代发及 IPv6 不保证接管。
+[宿主分流](../crates/hostd/src/routes.rs)只处理当前 UID 未打标的出站包。先查 DNS 映射的 IPv4 地址集合，再按套接字 cgroup 匹配游戏 TCP/UDP，后者跳过 DNS、非单播、常见私网和控制地址。两者共用一个标记和策略路由表，经同一 veth 与 TUN 转发。只有分组规则命中才计入游戏出站统计。切换分组只替换游戏链和计数器，保留 DNS 映射。
+
+工作进程优先本地投递，只允许经源地址转换的应答从 TUN 转回宿主。网页展示的分组表示规则已安装，实际出站命中需查看流量统计。hostd 在分组变化时报告总数和最多 32 个末级单元名，不传分组路径或命令行。长名称可展开查看原文，展示上限不限制实际分流数量。发现 scope 前的首包、已建立连接、Steam 代发及 IPv6 不保证接管。
 
 概览和诊断页的游戏出站计数来自当前全部游戏分组共用的 nftables 计数器，重新绑定后归零。绑定期间 hostd 每 3 秒读取一次，沿现有控制连接上报。控制端只保存最近一次结果，从宿主采样起满 9 秒就标为暂无数据。TUN 收发按整个加速会话累计，包含其他规则引入的流量。游戏命中说明出站包匹配了规则，无法单独证明对端收到或返回了数据。
 
-辅助服务先保存租约，再创建 veth、按用户分流 DNS 并添加策略路由。删除网卡前核对类型和租约别名，避免误删同名替代网卡。正常停止、控制连接断开和工作进程退出都会触发回收。辅助服务异常退出由 `ExecStopPost` 根据租约补清理。清理失败会保留租约，下次接入时持锁重试。若旧接口仍存在，需人工核对归属。收到 SIGTERM 后控制端取消更新和加速，HTTP 与后台任务共用 20 秒等待期限，Compose 预留 30 秒。
+辅助服务从当前 IPv4 策略规则中检查标记、掩码及路由表冲突。选好未占用的标记和表号后先保存租约，再创建 veth、添加策略路由并启用分流。删除网卡前核对类型和租约别名，避免误删同名替代网卡。正常停止、控制连接断开和工作进程退出都会触发回收。每个租约用同一个 libnftables 套接字串行更新带 `owner` 的表。即使 hostd 被强杀，内核也随套接字关闭撤销 DNS 重定向和打标。`ip rule` 和仍存活的 veth 由 systemd 的 `ExecStopPost` 或容器监听器按租约补清理。清理失败会保留租约，下次接入时持锁重试。若旧接口仍存在，需人工核对归属。收到 SIGTERM 后控制端取消更新和加速，HTTP 与后台任务共用 20 秒等待期限，Compose 预留 30 秒。
 
-[容器部署](container.md) · [原生配置](configuration.md) · [回归验证](verification.md)
+[容器部署](../compose/README.md) · [原生配置](configuration.md) · [回归验证](verification.md)

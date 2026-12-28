@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Exercise hostd serve/cleanup with no system service, user data or external network."""
+import json
+import os
+from pathlib import Path
+import runpy
+import signal
+import socket
+import subprocess as sp
+import sys
+import time
+from contextlib import contextmanager
+
+fixture = runpy.run_path(str(Path(__file__).with_name("check-steam-routing")))
+TARGET, OTHER = fixture["TARGET"], fixture["OTHER"]
+process, expect = fixture["process"], fixture["expect"]
+runtime = Path("/run/uu-linux-hybrid-host-test")
+query = bytes.fromhex("abcd01000001000000000000") + b"\x05route\x07example\x00\x00\x01\x00\x01"
+
+
+@contextmanager
+def service(binary, *, collision=False):
+    runtime.mkdir(mode=0o700, exist_ok=True)
+    with process("unshare", "-n", *fixture["SCRIPT"], "peer", "game") as engine:
+        expect(engine, "ready")
+        client, server = socket.socketpair()
+        with sp.Popen([binary, "serve"], stdin=server, stdout=server,
+                      stderr=sp.PIPE if collision else None) as daemon, client, server:
+            server.close()
+            client.settimeout(3)
+            with client.makefile("rwb", buffering=0) as stream:
+                stream.write(json.dumps({"type": "open", "pid": engine.pid}).encode() + b"\n")
+                if json.loads(stream.readline())["type"] != "link_ready":
+                    raise RuntimeError("宿主链路未就绪")
+                expect(engine, "listening", "uuingress0 198.18.0.2/30 198.18.0.1")
+                yield daemon, stream
+
+
+def paths(udp, connected, dns, expected):
+    dns.send(query)
+    answer = socket.inet_ntoa(dns.recv(512)[-4:])
+    connected.send(b"?")
+    with socket.create_connection(TARGET, 2) as tcp:
+        actual = (fixture["udp_path"](udp, TARGET), connected.recv(16).decode(),
+                  tcp.recv(16).decode(), fixture["udp_path"](udp, OTHER))
+    if actual != (expected, expected, expected, "direct") or answer != (TARGET if expected == "game" else OTHER)[0]:
+        raise RuntimeError(f"预期 {expected}，实际 DNS {answer}，UDP、已连接 UDP、TCP、无关地址 {actual}")
+
+
+def reserved_marks(binary):
+    # No candidate can coexist with this mark range. Refuse before
+    # recording a lease or attempting to change any routing state.
+    selector = ["pref", "17000", "fwmark", "0x55000000/0xff000000", "table", "123"]
+    fixture["ip"]("rule", "add", *selector)
+    runtime.mkdir(mode=0o700)
+    with process("unshare", "-n", "cat") as worker:
+        worker.stdin.write(b"ready\n")
+        expect(worker, "ready")
+        client, server = socket.socketpair()
+        with client, server:
+            client.sendall(json.dumps({"type": "open", "pid": worker.pid}).encode() + b"\n")
+            result = sp.run([binary, "serve"], stdin=server, stdout=server, stderr=sp.PIPE, timeout=3)
+            if result.returncode <= 0 or "空闲的网络标记" not in result.stderr.decode() or any(runtime.iterdir()):
+                raise RuntimeError("网络标记冲突时未按预期拒绝接入")
+    runtime.rmdir()
+    fixture["ip"]("rule", "del", *selector)
+
+
+def collision(binary):
+    with service(binary, collision=True) as (daemon, stream):
+        # Force creation to fail after the route and rule are installed.
+        lease = json.loads((runtime / "lease").read_text())
+        name = f"uu_linux_hybrid_{lease['id']}"
+        sp.run(["nft", "add", "table", "inet", name], check=True)
+        stream.write(b'{"type":"activate"}\n')
+        if daemon.wait(timeout=3) <= 0 or name.encode() not in daemon.stderr.read():
+            raise RuntimeError("未正确拒绝同名防火墙表")
+        if b"16000:" in sp.check_output(["ip", "-4", "rule"]):
+            raise RuntimeError("激活失败后仍有策略规则")
+        sp.run([binary, "cleanup"], check=True)
+        sp.run(["nft", "delete", "table", "inet", name], check=True)
+
+
+def crash(binary):
+    with service(binary) as (daemon, stream), socket.socket(type=socket.SOCK_DGRAM) as udp, \
+            socket.socket(type=socket.SOCK_DGRAM) as connected, socket.socket(type=socket.SOCK_DGRAM) as dns:
+        for sock in (udp, connected, dns):
+            sock.settimeout(2)
+        connected.connect(TARGET)
+        dns.connect(("192.0.2.2", 53))
+        paths(udp, connected, dns, "direct")
+        stream.write(b'{"type":"activate"}\n')
+        if json.loads(stream.readline())["type"] != "host_ready":
+            raise RuntimeError("未能激活 DNS 分流")
+        paths(udp, connected, dns, "game")
+        for fd in Path(f"/proc/{daemon.pid}/fdinfo").iterdir():
+            if int(fd.name) > 2:
+                flags = int(fd.read_text().split("flags:", 1)[1].split()[0], 8)
+                if not flags & os.O_CLOEXEC:
+                    raise RuntimeError("辅助进程持有可被采样程序继承的描述符")
+        daemon.kill()
+        if daemon.wait(timeout=3) != -signal.SIGKILL:
+            raise RuntimeError("强杀 hostd 失败")
+        # No post-stop hook yet. Both peers and the policy rule are still live.
+        if b"16000:" not in sp.check_output(["ip", "-4", "rule"]) or sp.check_output(["nft", "list", "tables"]):
+            raise RuntimeError("未能确认内核独立撤销分流表")
+        paths(udp, connected, dns, "direct")
+    # Worker exit and kernel network namespace teardown are asynchronous.
+    # Native recovery deliberately refuses a still-visible old interface.
+    old = json.loads((runtime / "lease").read_text())
+    name = f"uuin{old['pid']:x}"
+    deadline = time.monotonic() + 2
+    while any(link["ifname"] == name for link in json.loads(sp.check_output(["ip", "-j", "link"]))):
+        if time.monotonic() >= deadline:
+            raise RuntimeError("工作进程退出后旧网卡未消失")
+        time.sleep(.02)
+    # Leave the lease and rule for the next session.
+    with service(binary) as (daemon, stream):
+        if b"16000:" in sp.check_output(["ip", "-4", "rule"]):
+            raise RuntimeError("新会话没有清理旧策略规则")
+        stream.write(b'{"type":"stop"}\n')
+        if json.loads(stream.readline())["type"] != "host_stopped" or daemon.wait(timeout=3):
+            raise RuntimeError("恢复后新会话停止失败")
+        sp.run([binary, "cleanup"], check=True)
+
+
+def check(binary):
+    # Called only inside fresh mount, user and network namespaces.
+    for directory in ("/run", "/etc"):
+        sp.run(["mount", "-t", "tmpfs", "tmpfs", directory], check=True)
+    Path("/etc/resolv.conf").write_text("nameserver 192.0.2.2\n")
+    Path("/run/uu-linux-hybrid-host").mkdir()
+    os.environ["RUNTIME_DIRECTORY"] = str(runtime)
+    with fixture["direct_exit"]():
+        before = fixture["network_state"]()
+        for test in (reserved_marks, collision, crash):
+            test(binary)
+            if runtime.exists() or fixture["network_state"]() != before:
+                raise RuntimeError("租约或网络配置未完全回收")
+    print("已验证 hostd 标记冲突、激活失败、同名表保护、强杀后 DNS、UDP 和 TCP 新连接恢复直连及下次接入回收租约。")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "isolated":
+        if os.getuid() != 0 or any(os.readlink("/proc/self/ns/" + ns) == os.environ["PARENT_" + ns]
+                                  for ns in ("net", "mnt", "user")):
+            sys.exit("缺少隔离环境")
+        check(sys.argv[2])
+    elif len(sys.argv) <= 2 and os.getuid() != 0:
+        binary = sys.argv[1] if len(sys.argv) == 2 else "target/debug/uu-linux-hybrid-hostd"
+        for ns in ("net", "mnt", "user"):
+            os.environ["PARENT_" + ns] = os.readlink("/proc/self/ns/" + ns)
+        os.environ["UU_TUN_PARENT_NETNS"] = os.environ["PARENT_net"]
+        sp.run(["timeout", "-k", "2", "25", "unshare", "-Urnm", sys.executable,
+                __file__, "isolated", str(Path(binary).resolve())], check=True)
+    else:
+        sys.exit("以普通用户运行 check-host-recovery [hostd 路径]")

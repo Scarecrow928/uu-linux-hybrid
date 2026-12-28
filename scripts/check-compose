@@ -1,10 +1,10 @@
 #!/bin/bash
-# Use a disposable directory, an empty relay mount and no real user credentials.
+# Use a disposable directory, an empty socket mount and no real user credentials.
 set -euo pipefail
 export UU_CONTAINER_IMAGE=${1:?请指定本地镜像}
 podman image exists "$UU_CONTAINER_IMAGE"
-export UU_CONTAINER_PORT=${2:-38765}
-unset UU_CONTAINER_DATA UU_CONTAINER_KEY UU_CONTAINER_CONFIG
+port=${2:-38765}
+unset UU_CONTAINER_DATA UU_LISTEN
 tmp=$(mktemp -d)
 cd "$tmp"
 project="uuhcheck$$"
@@ -20,7 +20,11 @@ podman cp "$cid":/opt/uu-linux-hybrid/. .
 podman rm "$cid" >/dev/null
 cid=
 [[ ! -e uu-linux-hybrid ]]
-mkdir relay
+mkdir socket
+mkdir -m 700 data
+cp .env.example .env
+cp config.toml.example data/config.toml
+printf 'listen = "127.0.0.1:%s"\n' "$port" >> data/config.toml
 health() {
     local container
     container=$(compose ps -q | head -1)
@@ -31,50 +35,63 @@ health() {
     podman logs "$container" >&2
     return 1
 }
-for file in compose.yaml compose.full.yaml; do
-    sed -i 's|${XDG_RUNTIME_DIR:?}/uu-linux-hybrid-host-relay|./relay|' "$file"
-    compose up -d
-    health
-    [[ $(stat -c %u:%a data) == "$UID:700" ]]
-    [[ $(stat -c %u:%a:%s data/account.key) == "$UID:600:32" ]]
-    if [[ -e original ]]; then ! cmp -s original data/account.key || exit 1; fi
-    cp data/account.key original
-    (umask 077; mkdir -p data/cache/images data/cache/wine data/state)
-    printf '["fixture"]' >data/state/recent.json
-    printf 'image' >"data/cache/images/$(printf '%064d' 1)"
-    touch data/cache/wine/.uu-linux-hybrid
-    printf 'fixture' >data/cache/wine/fixture.pcap
-    compose stop
-    compose start
-    health
-    compose down
-    compose up -d
-    health
-    cmp original data/account.key
-    [[ $(cat data/state/recent.json) == '["fixture"]' ]]
-    curl --noproxy '*' -fsS -H 'x-uu-linux-hybrid: 1' "http://127.0.0.1:$UU_CONTAINER_PORT/api/cache" |
-        python3 -c 'import json,sys; c=json.load(sys.stdin); assert c["images"]=={"count":1,"bytes":5} and c["wine_bytes"]>0'
-    curl --noproxy '*' -fsS -X DELETE -H 'x-uu-linux-hybrid: 1' "http://127.0.0.1:$UU_CONTAINER_PORT/api/cache/wine"
-    [[ ! -e data/cache/wine/fixture.pcap && -f data/state/recent.json ]]
-    cmp original data/account.key
-    compose down
-    mv data "$file.data"
-    echo "$file PASS"
-done
-export UU_CONTAINER_KEY=$tmp/original
-sed -i -e 's/# UU_CREDENTIAL_KEY_PATH:/UU_CREDENTIAL_KEY_PATH:/' -e 's/# - ${UU_CONTAINER_KEY/- ${UU_CONTAINER_KEY/' "$file"
+file=compose.podman.yaml
+sed -i 's|/run/uu-linux-hybrid-listener|./socket|' "$file"
+compose up -d
+health
+[[ $(stat -c %u:%a data) == "$UID:700" ]]
+[[ $(stat -c %u:%a:%s data/account.key) == "$UID:600:32" ]]
+cp data/account.key original
+(umask 077; mkdir -p data/cache/images data/cache/wine data/state)
+printf '["fixture"]' >data/state/recent.json
+printf 'image' >"data/cache/images/$(printf '%064d' 1)"
+touch data/cache/wine/.uu-linux-hybrid
+printf 'fixture' >data/cache/wine/fixture.pcap
+compose stop
+compose start
+health
+compose down
+compose up -d
+health
+cmp original data/account.key
+[[ $(cat data/state/recent.json) == '["fixture"]' ]]
+curl --noproxy '*' -fsS -H 'x-uu-linux-hybrid: 1' "http://127.0.0.1:$port/api/cache" |
+    python3 -c 'import json,sys; c=json.load(sys.stdin); assert c["images"]=={"count":1,"bytes":5} and c["wine_bytes"]>0'
+curl --noproxy '*' -fsS -X DELETE -H 'x-uu-linux-hybrid: 1' "http://127.0.0.1:$port/api/cache/wine"
+[[ ! -e data/cache/wine/fixture.pcap && -f data/state/recent.json ]]
+cmp original data/account.key
+compose down
+mv data "$file.data"
+echo "$file PASS"
+mkdir -m 700 data
+cp original account.key
+sed -i 's/# - .\/account.key/- .\/account.key/' "$file"
+printf 'UU_LISTEN=127.0.0.1:%s\n' "$port" >> .env
+cat >data/config.toml <<'TOML'
+listen = "127.0.0.1:1"
+credential_key_path = "/run/secrets/uu-linux-hybrid-key"
+host_ingress = "disabled"
+state_dir = "my-state"
+cache_dir = "my-cache"
+TOML
 compose up -d
 health
 [[ ! -e data/account.key ]]
-cmp original compose.full.yaml.data/account.key
+cmp original account.key
+curl --noproxy '*' -fsS -H 'x-uu-linux-hybrid: 1' "http://127.0.0.1:$port/api/settings" |
+    python3 -c 'import json,sys
+s=json.load(sys.stdin)
+assert s["listen"]=="127.0.0.1:"+sys.argv[1] and s["ingress"]=="disabled"
+assert s["state_dir"]=="/var/lib/uu-linux-hybrid/my-state"
+assert s["cache_dir"]=="/var/lib/uu-linux-hybrid/my-cache"' "$port"
 compose down
-file=
 reject() {
     if timeout 8 podman run --rm --userns=keep-id:uid=1000,gid=1000 --network none -v "$tmp/data:/var/lib/uu-linux-hybrid" "$UU_CONTAINER_IMAGE" >log 2>&1; then exit 1; fi
     grep -q "$1" log
 }
-mkdir -p data/state
-touch data/state/account.file.cred
+printf 'state_dir = "private"\n' > data/config.toml
+mkdir -p data/private
+touch data/private/account.file.cred
 reject 原密钥
 [[ ! -e data/account.key ]]
 touch data/account.key
@@ -84,4 +101,11 @@ cp original data/account.key
 chmod 644 data/account.key
 reject 0600
 cmp original data/account.key
+printf 'credential_backend = "disabled"\n' > data/config.toml
+mv data/account.key damaged
+compose up -d
+health
+[[ ! -e data/account.key ]]
+compose down
+file=
 echo 'PASS'

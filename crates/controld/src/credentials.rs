@@ -1,8 +1,8 @@
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-    path::PathBuf,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -128,24 +128,7 @@ impl Store {
             .mode(0o700)
             .create(directory)?;
 
-        let mut suffix = [0_u8; 12];
-        openssl::rand::rand_bytes(&mut suffix).map_err(io::Error::other)?;
-        let suffix: String = suffix.iter().map(|byte| format!("{byte:02x}")).collect();
-        let temporary = directory.join(format!(".account-{suffix}.tmp"));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        let result = file
-            .write_all(&encrypted)
-            .and_then(|()| file.sync_all())
-            .and_then(|()| fs::rename(&temporary, &self.path));
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result?;
-        File::open(directory)?.sync_all()
+        publish(directory, &encrypted, |temp| fs::rename(temp, &self.path))
     }
 
     pub fn clear(&self) -> io::Result<()> {
@@ -154,6 +137,79 @@ impl Store {
             result => result,
         }
     }
+}
+
+fn publish(
+    directory: &Path,
+    bytes: &[u8],
+    commit: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut suffix = [0_u8; 12];
+    openssl::rand::rand_bytes(&mut suffix).map_err(io::Error::other)?;
+    let suffix: String = suffix.iter().map(|byte| format!("{byte:02x}")).collect();
+    let temporary = directory.join(format!(".account-{suffix}.tmp"));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    let result = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| commit(&temporary));
+    let _ = fs::remove_file(&temporary);
+    result?;
+    File::open(directory)?.sync_all()
+}
+
+// Only a new container volume gets an automatic key. Never replace a key
+// another process published, or generate one for existing ciphertext.
+pub fn prepare_container(cfg: &config::Config) -> io::Result<()> {
+    let Some(root) = &cfg.container_root else {
+        return Ok(());
+    };
+    let directory = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(root)?;
+    let meta = directory.metadata()?;
+    if meta.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::other("数据目录必须归当前用户所有。"));
+    }
+    if meta.mode() & 0o7777 != 0o700 {
+        directory.set_permissions(fs::Permissions::from_mode(0o700))?;
+    }
+    if !matches!(cfg.credential_backend, CredentialBackend::File) {
+        return Ok(());
+    }
+    let key = cfg
+        .credential_key_path
+        .as_ref()
+        .expect("validated file backend");
+    if key == &root.join("account.key") && !key.try_exists()? {
+        match cfg.credential_path.symlink_metadata() {
+            Ok(_) => return Err(io::Error::other("已有登录密文，请恢复原密钥后重启。")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let mut bytes = [0; 32];
+        openssl::rand::rand_bytes(&mut bytes).map_err(io::Error::other)?;
+        publish(root, &bytes, |temp| match fs::hard_link(temp, key) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            result => result,
+        })?;
+    }
+    let meta = key.symlink_metadata()?;
+    if !meta.is_file()
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.mode() & 0o7777 != 0o600
+        || meta.len() != 32
+    {
+        return Err(io::Error::other(
+            "登录密钥须是当前用户持有的 0600 文件，长度为 32 字节。",
+        ));
+    }
+    Ok(())
 }
 
 fn systemd_crypt(operation: &str, bytes: &[u8]) -> io::Result<Vec<u8>> {

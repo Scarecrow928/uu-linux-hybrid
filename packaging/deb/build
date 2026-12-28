@@ -20,7 +20,7 @@ Architecture: amd64
 Section: net
 Priority: optional
 Maintainer: Scarecrow928 <Scarecrow928@users.noreply.github.com>
-Depends: libc6 (>= 2.41), libgcc-s1, systemd (>= 257), dbus-user-session, sudo, passwd, bash, util-linux, wine, wine32:i386, libpcap0.8t64:i386, 7zip, ca-certificates, curl, bind9-dnsutils, iproute2, nftables, openssl, slirp4netns
+Depends: libc6 (>= 2.41), libgcc-s1, systemd (>= 257), dbus-user-session, sudo, passwd, bash, util-linux, wine, wine32:i386, libpcap0.8t64:i386, 7zip, ca-certificates, curl, bind9-dnsutils, iproute2, nftables, libnftables1, openssl, slirp4netns
 Description: Unofficial Linux client for NetEase UU using Rust and Wine
 META
 dpkg-deb --root-owner-group --build "$root" "$out/uu-linux-hybrid_${version}-1_amd64.deb"

@@ -39,7 +39,7 @@ case "$platform" in
             tar -xzf /work/*.tar.gz --strip-components=1
             tar -xf /work/web.tar
             apt-get update
-            apt-get install -y --no-install-recommends gcc-mingw-w64-i686
+            apt-get install -y --no-install-recommends gcc-mingw-w64-i686 libnftables1
             cargo test --workspace --locked
             make build
             scripts/check-install-layout

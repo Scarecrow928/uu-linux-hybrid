@@ -31,7 +31,11 @@ def peer(label):
     ip("addr", "add", address, "dev", dev)
     ip("route", "add", "default", "via", gateway)
     ip("link", "set", "lo", "up")
-    sockets = [sys.stdin]
+    # Synthetic DNS for the hostd recovery test. Both exits serve TARGET,
+    # but only the engine advertises it through the DNS proxy.
+    dns = socket.socket(type=socket.SOCK_DGRAM)
+    dns.bind((address.split("/")[0], 5300 if label == "game" else 53))
+    sockets = [sys.stdin, dns]
     for addr in (TARGET, OTHER, LAN):
         ip("addr", "add", addr[0] + "/32", "dev", "lo")
         udp = socket.socket(type=socket.SOCK_DGRAM)
@@ -46,7 +50,12 @@ def peer(label):
         for s in select.select(sockets, [], [])[0]:
             if s == sys.stdin:
                 return
-            if s == tcp:
+            if s == dns:
+                query, addr = dns.recvfrom(512)
+                answer = TARGET if label == "game" else OTHER
+                dns.sendto(query[:2] + bytes.fromhex("81800001000100000000") + query[12:]
+                           + bytes.fromhex("c00c00010001000000020004") + socket.inet_aton(answer[0]), addr)
+            elif s == tcp:
                 conn, _ = tcp.accept()
                 with conn:
                     conn.sendall(label.encode())
@@ -290,15 +299,23 @@ def check_steam(binary, app):
             traffic(helper, revision, 3, 87)
             expect(client, "game", "tcp")
             traffic(helper, revision, 4, 88, exact=False)
+            # An existing mapped address must survive game chain replacement.
+            lookup = sp.check_output(["dig", "@127.0.0.2", "route.example", "+noedns", "+short", "+tries=1"])
+            if lookup.decode().strip() != TARGET[0]:
+                raise RuntimeError("DNS 目标未登记")
             with steam(4) as duplicate:
                 started(duplicate)
                 routing(helper, "bound", 2, "steam")
-                expect(duplicate, "game", "udp")
-                expect(client, "game", "udp")
-                expect(prefix, "direct", "udp")
+                expect(duplicate, "game", "new")
+                expect(client, "game", "new")
+                expect(prefix, "direct", "new")
             revision = routing(helper, "bound", 1, "steam")
-            traffic(helper, revision)
+            expect(prefix, "game", "udp")
+            expect(prefix, "direct", "marked")
             expect(client, "game", "udp")
+            traffic(helper, revision)  # DNS takes priority and is not counted as a group hit.
+            expect(client, "game", "new")
+            traffic(helper, revision, 1, 29)
         expect(client, "direct", "udp")
         expect(client, "direct", "connected")
     print("已验证 Steam 直属与嵌套分组、前缀隔离、重新绑定计数和停止回滚。")
@@ -518,9 +535,9 @@ def check_incomplete_activation(binary):
         raise RuntimeError("激活前工作进程退出，隔离网络状态未恢复")
 
 
-def check(binary):
+@contextmanager
+def direct_exit():
     ip("link", "set", "lo", "up")
-    tag = os.getpid()
     with process("unshare", "-n", *SCRIPT, "peer", "direct") as direct:
         expect(direct, "ready")
         ip("link", "add", "direct", "type", "veth", "peer", "name", "uplink", "netns", str(direct.pid))
@@ -528,6 +545,12 @@ def check(binary):
         ip("link", "set", "direct", "up")
         ip("route", "add", "default", "via", "192.0.2.2")
         expect(direct, "listening", "uplink 192.0.2.2/30 192.0.2.1")
+        yield
+
+
+def check(binary):
+    tag = os.getpid()
+    with direct_exit():
         check_incomplete_activation(binary)
         check_steam(binary, int(os.environ["UU_FIXTURE_APP"]))
         with tempfile.TemporaryDirectory(prefix="uu-game-fixture-") as directory:
@@ -537,7 +560,7 @@ def check(binary):
 def run(binary):
     if binary in ("-h", "--help"):
         print("用法：check-steam-routing [uu-linux-hybrid-controld 路径]")
-        print("需要用户 systemd、cgroup v2、ip、nft、unshare、nsenter 和 /dev/net/tun。无需登录。")
+        print("需要用户 systemd、cgroup v2、ip、nft、dig、unshare、nsenter 和 /dev/net/tun。无需登录。")
         return
     if os.getuid() == 0:
         sys.exit("请在桌面用户会话中运行，无需 sudo。")

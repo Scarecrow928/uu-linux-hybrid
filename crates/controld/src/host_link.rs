@@ -14,8 +14,7 @@ use std::{
 use uu_linux_hybrid_hostd::protocol::{self, Event, Frames, Request, Routing, State, Targets};
 
 use uu_linux_hybrid_hostd::{
-    DnsRedirect, HOST, HostLink, LeaseRecord, PEER, PEER_LINK, PolicyRoutes, cleanup_lease, ip,
-    lease, nft, peer_uid,
+    HOST, HostLink, LeaseRecord, PEER, PEER_LINK, cleanup_lease, ip, lease, nft, peer_credentials,
 };
 const FIXTURE_ADDR: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 17);
 
@@ -265,12 +264,17 @@ fn fixture_exchange(child: &mut Child, exit: FixtureExit) -> io::Result<()> {
     }
     assert_udp_reuse(&browser_dns, 2, FIXTURE_ADDR)?;
     assert_padded_dns(&browser_dns)?;
+    for (address, mapped) in [(FIXTURE_ADDR, true), (Ipv4Addr::LOCALHOST, false)] {
+        if helper.request(Request::CheckMapping { address })? != (Event::Mapping { mapped }) {
+            return Err(io::Error::other("宿主 DNS 目标登记结果不符"));
+        }
+    }
     assert_dns("workstation", false, &ordinary_addr)?;
     assert_dns("ordinary.example", false, &ordinary_addr)?;
     assert_dns("retry.example", false, &BACKUP_DNS.to_string())?;
     assert_dns("route.example", true, &FIXTURE_ADDR.to_string())?;
     assert_dns("route.example", false, &FIXTURE_ADDR.to_string())?;
-    let client = UdpSocket::bind((HOST, 0))?;
+    let client = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
     client.connect((FIXTURE_ADDR, 42000))?;
     client.set_read_timeout(Some(Duration::from_secs(3)))?;
     client.send(b"uu-ingress")?;
@@ -284,6 +288,9 @@ fn fixture_exchange(child: &mut Child, exit: FixtureExit) -> io::Result<()> {
         worker.kill()?;
         worker.wait()?;
         helper.stopped = true;
+        // No ExecStopPost yet. A live worker and stale rule must not
+        // prevent the kernel from restoring the browser's existing socket.
+        assert_udp_reuse(&browser_dns, 4, Ipv4Addr::new(127, 0, 0, 2))?;
         // Recovery must clean the rules even if it cannot claim the link.
         let result = uu_linux_hybrid_hostd::recover_lease(&state);
         if result.is_ok() || !state.try_exists()? {
@@ -346,10 +353,10 @@ fn assert_fixture_cleanup(record: &LeaseRecord) -> io::Result<()> {
         .args(["list", "tables"])
         .output()?;
     if link.status.success()
+        || !rules.status.success()
+        || !firewall.status.success()
         || String::from_utf8_lossy(&rules.stdout).contains("16000:")
-        || String::from_utf8_lossy(&firewall.stdout).contains("uu_linux_hybrid_game_")
-        || String::from_utf8_lossy(&rules.stdout).contains(&PolicyRoutes::table(record.id))
-        || String::from_utf8_lossy(&firewall.stdout).contains(&DnsRedirect::table(record.id))
+        || String::from_utf8_lossy(&firewall.stdout).contains("uu_linux_hybrid_")
     {
         return Err(io::Error::other(
             "接入测试退出后仍存在网卡、路由策略或 DNS 重定向",
@@ -542,17 +549,84 @@ use std::{io::Read, net::IpAddr, os::unix::fs::MetadataExt};
 
 const CONTROL_SOCKET: &str = "/run/uu-linux-hybrid-host/control.sock";
 
+#[derive(Clone, Copy)]
+enum Peer {
+    Uid(u32),
+    // Podman keep-id cannot represent host root in the controller's user namespace.
+    UnmappedHost { overflow: u32, gid: u32 },
+}
+
+fn initial_user_namespace(map: &str) -> bool {
+    let mut fields = map.split_whitespace();
+    // Viewed from a child namespace, the outside ID can itself be unmapped.
+    fields.next() == Some("0")
+        && matches!(fields.next(), Some("0" | "4294967295"))
+        && fields.next() == Some("4294967295")
+        && fields.next().is_none()
+}
+
+fn host_capabilities(status: &str) -> bool {
+    const REQUIRED: u64 = (1 << 12) | (1 << 19); // NET_ADMIN | SYS_PTRACE
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("CapEff:"))
+        .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+        .is_some_and(|caps| caps & REQUIRED == REQUIRED)
+}
+
+impl Peer {
+    fn direct(gid: Option<u32>) -> io::Result<Self> {
+        if let Some(gid) = gid
+            && !initial_user_namespace(&fs::read_to_string("/proc/self/uid_map")?)
+        {
+            let overflow = fs::read_to_string("/proc/sys/kernel/overflowuid")?
+                .trim()
+                .parse()
+                .map_err(|_| io::Error::other("无法确认未映射 UID"))?;
+            return Ok(Self::UnmappedHost { overflow, gid });
+        }
+        Ok(Self::Uid(0))
+    }
+
+    fn owner(self) -> u32 {
+        match self {
+            Self::Uid(uid) => uid,
+            Self::UnmappedHost { overflow, .. } => overflow,
+        }
+    }
+
+    fn verify(self, stream: &std::os::unix::net::UnixStream) -> io::Result<()> {
+        let cred = peer_credentials(stream.as_raw_fd())?;
+        // Overflow IDs are shared by unrelated users. Require the listener's
+        // mapped group and actual network privileges in the initial namespace.
+        if cred.uid == self.owner()
+            && match self {
+                Self::Uid(_) => true,
+                Self::UnmappedHost { gid, .. } => {
+                    let proc = PathBuf::from(format!("/proc/{}", cred.pid));
+                    cred.pid > 0
+                        && cred.gid == gid
+                        && initial_user_namespace(&fs::read_to_string(proc.join("uid_map"))?)
+                        && host_capabilities(&fs::read_to_string(proc.join("status"))?)
+                }
+            }
+        {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "宿主机辅助服务身份无效",
+        ))
+    }
+}
+
 struct Endpoint<'a> {
     path: &'a std::path::Path,
-    peer: u32,
-    relay: bool,
+    peer: Peer,
+    configured_gid: Option<u32>,
 }
 
 fn system_group() -> io::Result<u32> {
-    // A direct-access container uses the host GID, which may be absent from its NSS database.
-    if let Some(gid) = crate::config::get()?.host_gid {
-        return Ok(gid);
-    }
     let mut buffer = vec![0u8; 4096];
     loop {
         let mut group = std::mem::MaybeUninit::<libc::group>::uninit();
@@ -589,28 +663,24 @@ impl Endpoint<'_> {
 
         let directory =
             fs::symlink_metadata(self.path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
-        let (mode, directory_mask) = if self.relay {
-            (0o600, 0o077)
-        } else {
-            (0o660, 0o022)
-        };
         if !directory.is_dir()
-            || directory.uid() != self.peer
-            || directory.mode() & directory_mask != 0
+            || directory.uid() != self.peer.owner()
+            || directory.mode() & 0o022 != 0
             || !metadata.file_type().is_socket()
-            || metadata.uid() != self.peer
-            || metadata.mode() & 0o7777 != mode
+            || metadata.uid() != self.peer.owner()
+            || metadata.mode() & 0o7777 != 0o660
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "宿主机套接字或目录的属主、类型或权限异常。",
             ));
         }
-        if !self.relay && metadata.gid() != system_group()? {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "宿主机套接字所属组应为 uu-linux-hybrid。",
-            ));
+        let gid = match self.configured_gid {
+            Some(gid) => gid,
+            None => system_group()?,
+        };
+        if metadata.gid() != gid {
+            return Err(self.access_error());
         }
         // Check effective credentials without activating a systemd service on every status refresh.
         let path = std::ffi::CString::new(self.path.as_os_str().as_encoded_bytes())?;
@@ -618,25 +688,31 @@ impl Endpoint<'_> {
             != 0
         {
             let error = io::Error::last_os_error();
-            if !self.relay && error.kind() == io::ErrorKind::PermissionDenied {
-                return Err(io::Error::new(
-                    error.kind(),
-                    "当前进程无宿主接入权限，请确认已加入 uu-linux-hybrid 组并重新登录。",
-                ));
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                return Err(self.access_error());
             }
             return Err(error);
         }
         Ok(())
     }
 
+    fn access_error(&self) -> io::Error {
+        let message = if self.configured_gid.is_some() {
+            "无法访问 hostd 套接字。请核对 .env 中的桌面用户 UID、GID 和容器用户映射，再重建两个容器。"
+        } else {
+            "请检查宿主套接字是否属于 uu-linux-hybrid 组，确认已加入该组并重新登录。"
+        };
+        io::Error::new(io::ErrorKind::PermissionDenied, message)
+    }
+
     fn available(&self, required: bool) -> io::Result<bool> {
         let metadata = match fs::symlink_metadata(self.path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if required || self.relay {
-                    let message = if self.relay {
-                        "请启动当前用户的宿主接入中继。"
+                if required {
+                    let message = if self.configured_gid.is_some() {
+                        "请启动 hostd 容器并检查共享套接字目录。"
                     } else {
-                        "请启动宿主机辅助服务套接字。"
+                        "请启动 uu-linux-hybrid-hostd.socket。"
                     };
                     return Err(io::Error::new(error.kind(), message));
                 }
@@ -655,17 +731,10 @@ fn authorized_endpoint() -> io::Result<Option<Endpoint<'static>>> {
     if settings.ingress == Ingress::Disabled {
         return Ok(None);
     }
-    let endpoint = match settings.host_relay_socket.as_deref() {
-        Some(path) => Endpoint {
-            path,
-            peer: unsafe { libc::geteuid() },
-            relay: true,
-        },
-        None => Endpoint {
-            path: std::path::Path::new(CONTROL_SOCKET),
-            peer: 0,
-            relay: false,
-        },
+    let endpoint = Endpoint {
+        path: std::path::Path::new(CONTROL_SOCKET),
+        peer: Peer::direct(settings.host_gid)?,
+        configured_gid: settings.host_gid,
     };
     Ok(endpoint
         .available(settings.ingress == Ingress::Required)?
@@ -685,10 +754,8 @@ pub fn probe_host() -> io::Result<bool> {
     Ok(true)
 }
 
-fn ping(mut stream: std::os::unix::net::UnixStream, uid: u32) -> io::Result<()> {
-    if peer_uid(stream.as_raw_fd())? != uid {
-        return Err(io::Error::other("宿主机辅助服务身份无效"));
-    }
+fn ping(mut stream: std::os::unix::net::UnixStream, peer: Peer) -> io::Result<()> {
+    peer.verify(&stream)?;
     let timeout = Some(Duration::from_secs(3));
     stream.set_read_timeout(timeout)?;
     stream.set_write_timeout(timeout)?;
@@ -725,15 +792,10 @@ impl HostHelper {
         mut stream: std::os::unix::net::UnixStream,
         pid: u32,
         child: Option<Child>,
-        expected_uid: u32,
+        peer: Peer,
     ) -> io::Result<Self> {
         use std::os::fd::OwnedFd;
-        if peer_uid(stream.as_raw_fd())? != expected_uid {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "宿主机辅助服务身份无效",
-            ));
-        }
+        peer.verify(&stream)?;
         stream.set_write_timeout(Some(Duration::from_secs(3)))?;
         protocol::send(&mut stream, &Request::Open { pid })?;
         let fd: OwnedFd = stream.try_clone()?.into();
@@ -790,7 +852,12 @@ impl HostHelper {
             .stdin(Stdio::from(input))
             .stdout(Stdio::from(output))
             .spawn()?;
-        Self::from_socket(client, pid, Some(helper), unsafe { libc::geteuid() })
+        Self::from_socket(
+            client,
+            pid,
+            Some(helper),
+            Peer::Uid(unsafe { libc::geteuid() }),
+        )
     }
 
     pub fn activate(&mut self, targets: Targets) -> io::Result<()> {
@@ -829,16 +896,18 @@ impl HostHelper {
         Ok(None)
     }
 
+    fn reply(event: &Event) -> bool {
+        matches!(
+            event,
+            Event::Selection(_) | Event::Applied | Event::Mapping { .. } | Event::Rejected { .. }
+        )
+    }
+
     fn expect(&mut self, ready: Event, error: &str) -> io::Result<()> {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut reply = self.event(deadline)?;
-        // Only one group command can be outstanding when shutdown begins.
-        if ready == Event::HostStopped
-            && matches!(
-                reply,
-                Some(Event::Selection(_) | Event::Applied | Event::Rejected { .. })
-            )
-        {
+        // Only one command can be outstanding when shutdown begins.
+        if ready == Event::HostStopped && reply.as_ref().is_some_and(Self::reply) {
             reply = self.event(deadline)?;
         }
         if reply == Some(ready) {
@@ -851,14 +920,9 @@ impl HostHelper {
     pub fn request(&mut self, command: Request) -> io::Result<Event> {
         self.send(&command)?;
         match self.event(Instant::now() + Duration::from_secs(4))? {
-            Some(reply @ (Event::Selection(_) | Event::Applied | Event::Rejected { .. })) => {
-                Ok(reply)
-            }
-            None => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "宿主分组操作响应超时",
-            )),
-            _ => Err(io::Error::other("宿主分组操作响应异常")),
+            Some(reply) if Self::reply(&reply) => Ok(reply),
+            None => Err(io::Error::new(io::ErrorKind::TimedOut, "宿主操作响应超时")),
+            _ => Err(io::Error::other("宿主操作响应异常")),
         }
     }
     pub fn running(&mut self) -> io::Result<bool> {
@@ -900,28 +964,70 @@ mod endpoint_tests {
     };
 
     #[test]
-    fn relay_accepts_only_a_user_owned_private_socket_directory() {
-        let scratch = crate::components::test_scratch("relay-endpoint");
-        let path = scratch.0.join("control.sock");
-        let _listener = UnixListener::bind(&path).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o700)).unwrap();
-        let endpoint = Endpoint {
-            path: &path,
-            peer: unsafe { libc::geteuid() },
-            relay: true,
+    fn mapped_host_requires_initial_namespace_and_both_capabilities() {
+        assert!(initial_user_namespace("  0  0  4294967295\n"));
+        assert!(initial_user_namespace("0 4294967295 4294967295"));
+        assert!(!initial_user_namespace(
+            "0 1 1000\n1000 0 1\n1001 1001 64536"
+        ));
+        assert!(!initial_user_namespace("0 0 65536"));
+        assert!(!initial_user_namespace(""));
+        assert!(host_capabilities(
+            "Name:\thostd\nCapEff:\t0000000000081000\n"
+        ));
+        for status in [
+            "CapEff: 1000",
+            "CapEff: 80000",
+            "CapPrm: 81000",
+            "CapEff: bad!",
+        ] {
+            assert!(!host_capabilities(status));
+        }
+    }
+
+    #[test]
+    fn matching_overflow_uid_alone_never_authorizes_a_peer() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let peer = Peer::UnmappedHost {
+            overflow: unsafe { libc::geteuid() },
+            gid: unsafe { libc::getegid() } ^ 1,
         };
-        assert!(endpoint.available(false).unwrap());
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o660)).unwrap();
         assert_eq!(
-            endpoint.available(false).unwrap_err().kind(),
+            ping(client, peer).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o750)).unwrap();
-        assert_eq!(
-            endpoint.available(false).unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
+        assert_eq!(server.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn container_checks_the_mapped_group_and_reports_container_instructions() {
+        let scratch = crate::components::test_scratch("container-endpoint");
+        let path = scratch.0.join("control.sock");
+        let mut endpoint = Endpoint {
+            path: &path,
+            peer: Peer::Uid(unsafe { libc::geteuid() }),
+            configured_gid: Some(unsafe { libc::getegid() }),
+        };
+        assert!(
+            endpoint
+                .available(true)
+                .unwrap_err()
+                .to_string()
+                .contains("容器")
+        );
+        let _listener = UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o660)).unwrap();
+        assert!(endpoint.available(true).unwrap());
+        endpoint.configured_gid = Some(unsafe { libc::getegid() } ^ 1);
+        let error = endpoint.available(true).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("GID"));
+        endpoint.configured_gid = None;
+        assert!(
+            endpoint
+                .access_error()
+                .to_string()
+                .contains("uu-linux-hybrid 组")
         );
     }
 
@@ -931,8 +1037,8 @@ mod endpoint_tests {
         let path = scratch.0.join("control.sock");
         let endpoint = Endpoint {
             path: &path,
-            peer: 0,
-            relay: false,
+            peer: Peer::Uid(0),
+            configured_gid: None,
         };
         assert!(!endpoint.available(false).unwrap());
         assert_eq!(
@@ -972,7 +1078,8 @@ mod endpoint_tests {
         .unwrap();
         server.write_all(&sample[..10]).unwrap();
         let mut helper =
-            HostHelper::from_socket(client, 1, None, unsafe { libc::geteuid() }).unwrap();
+            HostHelper::from_socket(client, 1, None, Peer::Uid(unsafe { libc::geteuid() }))
+                .unwrap();
         helper
             .activate(Targets {
                 app: Some(730),
@@ -998,7 +1105,8 @@ mod endpoint_tests {
         let (client, server) = UnixStream::pair().unwrap();
         protocol::send(&server, &Event::LinkReady).unwrap();
         let mut helper =
-            HostHelper::from_socket(client, 1, None, unsafe { libc::geteuid() }).unwrap();
+            HostHelper::from_socket(client, 1, None, Peer::Uid(unsafe { libc::geteuid() }))
+                .unwrap();
         let status = Routing {
             state: State::Bound,
             source: Some(protocol::Source::Steam),
@@ -1031,7 +1139,8 @@ mod endpoint_tests {
             let (client, server) = UnixStream::pair().unwrap();
             protocol::send(&server, &Event::LinkReady).unwrap();
             let mut helper =
-                HostHelper::from_socket(client, 1, None, unsafe { libc::geteuid() }).unwrap();
+                HostHelper::from_socket(client, 1, None, Peer::Uid(unsafe { libc::geteuid() }))
+                    .unwrap();
             if !early {
                 protocol::send(&server, &Event::Applied).unwrap();
             }
@@ -1057,7 +1166,10 @@ mod endpoint_tests {
                 ));
                 protocol::send(server, &reply).unwrap();
             });
-            assert_eq!(ping(client, unsafe { libc::geteuid() }).is_ok(), valid);
+            assert_eq!(
+                ping(client, Peer::Uid(unsafe { libc::geteuid() })).is_ok(),
+                valid
+            );
             thread.join().unwrap();
         }
     }
@@ -1066,7 +1178,7 @@ mod endpoint_tests {
     fn an_unexpected_socket_peer_receives_no_worker_pid() {
         let (client, mut server) = UnixStream::pair().unwrap();
         let different_user = unsafe { libc::geteuid() }.wrapping_add(1);
-        let result = HostHelper::from_socket(client, 1, None, different_user);
+        let result = HostHelper::from_socket(client, 1, None, Peer::Uid(different_user));
         assert_eq!(
             result.err().unwrap().kind(),
             io::ErrorKind::PermissionDenied
