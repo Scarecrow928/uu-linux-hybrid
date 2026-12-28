@@ -1,7 +1,7 @@
 pkgname=@NAME@
 pkgver=@VERSION@
 pkgrel=1
-pkgdesc='Unofficial Linux client for NetEase UU using Rust and Wine'
+pkgdesc='Unofficial Linux client for NetEase UU Game Booster using Rust and Wine'
 arch=(x86_64)
 url='https://github.com/Scarecrow928/uu-linux-hybrid'
 license=(MIT)
