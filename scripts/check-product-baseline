@@ -29,6 +29,25 @@ def request(port, path, expected=200, *, method="GET", api_header=True, extra_he
         connection.close()
 
 
+def check_config(binary, root):
+    config = root / "config.toml"
+    env = {key: value for key, value in os.environ.items() if not key.startswith("UU_")}
+    env.update(UU_CONFIG=str(config), UU_CONTAINER_ROOT=str(root))
+
+    def reject(contents, reason):
+        config.write_text(contents)
+        result = subprocess.run([binary, "--healthcheck"], env=env, capture_output=True, timeout=5)
+        assert result.returncode != 0 and reason.encode() in result.stderr, reason
+        assert b"private-test-value" not in result.stderr
+        assert config.read_text() == contents
+
+    reject('listen = "127.0.0.1:8787"\npassword = "private-test-value"\n', "第 2 行")
+    reject('web_password_file = "account.key"', "共用文件")
+    reject('credential_path = "state/../account.key"', "共用文件")
+    reject('credential_path = "config.toml"', "共用文件")
+    reject('credential_path = "state/recent.json"', "共用文件")
+
+
 def check(binary, root, *, broken=False, updating=False, lan=False, protected=False):
     env = {key: value for key, value in os.environ.items() if not key.startswith("UU_")}
     for kind in ("CONFIG", "DATA", "STATE", "CACHE"):
@@ -223,6 +242,7 @@ if __name__ == "__main__":
     binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/uu-linux-hybrid-controld").resolve()
     with tempfile.TemporaryDirectory(prefix="uu-linux-hybrid-baseline-") as directory:
         root = Path(directory)
+        check_config(binary, root)
         check(binary, root / "protected", protected=True)
         check(binary, root / "lan", lan=True)
         check(binary, root, broken=False)

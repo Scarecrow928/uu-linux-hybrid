@@ -28,7 +28,7 @@ pub fn run(apply: bool) -> io::Result<()> {
     let wine_dir = cache.join("wine");
     let images_dir = cache.join("images");
     let files = [
-        state.join("recent.json"),
+        state.join(crate::recent::FILE_NAME),
         state.join("account.cred"),
         state.join("account.file.cred"),
         file,

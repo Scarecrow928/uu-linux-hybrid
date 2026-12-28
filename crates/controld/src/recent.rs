@@ -8,6 +8,8 @@ use std::{
 
 use crate::components::trusted_dir;
 
+pub const FILE_NAME: &str = "recent.json";
+pub const TEMP_NAME: &str = ".recent.tmp";
 const LIMIT: usize = 8;
 
 pub fn record(id: &str) -> io::Result<()> {
@@ -15,7 +17,7 @@ pub fn record(id: &str) -> io::Result<()> {
 }
 
 pub fn list(root: &Path) -> io::Result<Vec<String>> {
-    let path = root.join("recent.json");
+    let path = root.join(FILE_NAME);
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -43,7 +45,7 @@ pub fn change(root: &Path, id: &str, add: bool) -> io::Result<()> {
         ids.insert(0, id.to_owned());
     }
     ids.truncate(LIMIT);
-    let tmp = root.join(".recent.tmp");
+    let tmp = root.join(TEMP_NAME);
     if tmp.try_exists()? {
         fs::remove_file(&tmp)?;
     }
@@ -54,7 +56,7 @@ pub fn change(root: &Path, id: &str, add: bool) -> io::Result<()> {
         .open(&tmp)?;
     file.write_all(&serde_json::to_vec(&ids)?)?;
     file.sync_all()?;
-    fs::rename(tmp, root.join("recent.json"))
+    fs::rename(tmp, root.join(FILE_NAME))
 }
 
 #[cfg(test)]
@@ -64,7 +66,7 @@ mod tests {
     fn recent_is_bounded_unique_and_independent_of_components() {
         let dir = crate::components::test_scratch("recent");
         let path = &dir.0;
-        fs::write(path.join("recent.json"), b"broken").unwrap();
+        fs::write(path.join(FILE_NAME), b"broken").unwrap();
         for n in 0..10 {
             change(path, &n.to_string(), true).unwrap();
         }

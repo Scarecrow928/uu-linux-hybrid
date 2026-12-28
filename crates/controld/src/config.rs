@@ -105,8 +105,21 @@ impl Config {
                     .map(|path| path.join("uu-linux-hybrid/config.toml"))
             });
         let file = match config.as_deref().map(fs::read_to_string) {
-            Some(Ok(contents)) => toml::from_str::<FileConfig>(&contents)
-                .map_err(|error| io::Error::other(format!("配置文件格式错误（{error}）")))?,
+            Some(Ok(contents)) => toml::from_str::<FileConfig>(&contents).map_err(|error| {
+                // TOML's Display includes the source line and sometimes the value.
+                let location = error
+                    .span()
+                    .map(|span| {
+                        let line = contents.as_bytes()[..span.start]
+                            .iter()
+                            .filter(|&&b| b == b'\n')
+                            .count()
+                            + 1;
+                        format!("（第 {line} 行）")
+                    })
+                    .unwrap_or_default();
+                io::Error::other(format!("配置文件格式错误{location}，请检查选项名称和值。"))
+            })?,
             Some(Err(error)) if explicit.is_some() || error.kind() != io::ErrorKind::NotFound => {
                 return Err(error);
             }
@@ -222,14 +235,20 @@ impl Config {
         let credential_path = path("UU_CREDENTIAL_PATH", file.credential_path)
             .unwrap_or_else(|| state_dir.join(credential_filename));
         let web_password_file = path("UU_WEB_PASSWORD_FILE", file.web_password_file);
-        if !matches!(credential_backend, CredentialBackend::Disabled) {
-            for secret in [&credential_key_path, &web_password_file]
-                .into_iter()
-                .flatten()
-            {
-                separate_files(&credential_path, secret)?;
-            }
-        }
+        let recent = state_dir.join(crate::recent::FILE_NAME);
+        let pending = state_dir.join(crate::recent::TEMP_NAME);
+        let files = [
+            config.as_ref(),
+            Some(&recent),
+            Some(&pending),
+            (!matches!(credential_backend, CredentialBackend::Disabled))
+                .then_some(&credential_path),
+            credential_key_path
+                .as_ref()
+                .filter(|_| matches!(credential_backend, CredentialBackend::File)),
+            web_password_file.as_ref(),
+        ];
+        separate_files(files.into_iter().flatten())?;
         Ok(Self {
             listen,
             lan_test: lan_test || !listen.ip().is_loopback(),
@@ -299,15 +318,40 @@ fn parse_env<T: std::str::FromStr>(name: &str) -> io::Result<Option<T>> {
     }
 }
 
-// Saving replaces this path and logout unlinks it. Neither may target a secret.
-fn separate_files(credential: &Path, secret: &Path) -> io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let same = match (credential.metadata(), secret.metadata()) {
-        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
-        _ => false,
-    };
-    if credential == secret || same {
-        return Err(io::Error::other("账号凭据不能与密钥或网页管理密码共用文件"));
+// Resolve the parent directory even if the destination doesn't exist yet.
+// A fresh volume may still be missing the directories before a "..".
+fn destination(path: &Path) -> PathBuf {
+    let mut name = PathBuf::new();
+    for part in path.components() {
+        if part == std::path::Component::ParentDir {
+            name = name.canonicalize().unwrap_or(name);
+            name.pop();
+        } else {
+            name.push(part);
+        }
+    }
+    if let (Some(parent), Some(file)) = (name.parent(), name.file_name())
+        && let Ok(dir) = parent.canonicalize()
+    {
+        return dir.join(file);
+    }
+    name
+}
+
+// Session and recent-game writes replace their destinations. Logout unlinks the session.
+fn separate_files<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> io::Result<()> {
+    use std::{collections::HashSet, os::unix::fs::MetadataExt};
+    let mut names = HashSet::new();
+    let mut inodes = HashSet::new();
+    for path in paths {
+        let duplicate = path
+            .metadata()
+            .is_ok_and(|m| !inodes.insert((m.dev(), m.ino())));
+        if !names.insert(destination(path)) || duplicate {
+            return Err(io::Error::other(
+                "配置、最近游戏、账号凭据、密钥和网页管理密码不能共用文件",
+            ));
+        }
     }
     Ok(())
 }
@@ -317,9 +361,15 @@ fn secrets_must_be_separate_from_the_session_file() {
     let root = crate::components::test_scratch("secret-paths");
     let secret = root.0.join("key");
     let session = root.0.join("session");
-    assert!(separate_files(&secret, &secret).is_err());
+    assert!(separate_files([&secret, &secret]).is_err());
+    let link = root.0.join("dir");
+    std::os::unix::fs::symlink(&root.0, &link).unwrap();
+    assert!(separate_files([&secret, &link.join("key")]).is_err());
     fs::write(&secret, b"fixture").unwrap();
-    separate_files(&session, &secret).unwrap();
+    separate_files([&session, &secret]).unwrap();
+    let alias = root.0.join("alias");
+    fs::hard_link(&secret, &alias).unwrap();
+    assert!(separate_files([&session, &secret, &alias]).is_err());
     std::os::unix::fs::symlink(&secret, &session).unwrap();
-    assert!(separate_files(&session, &secret).is_err());
+    assert!(separate_files([&session, &secret]).is_err());
 }
