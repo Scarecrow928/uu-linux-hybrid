@@ -19,7 +19,7 @@ pub fn stop_server(prefix: &Path, server: &Path) -> io::Result<()> {
     }
     let control = |operation| {
         Command::new("timeout")
-            .arg("5s")
+            .args(["-k", "1s", "5s"])
             .arg(server)
             .arg(operation)
             .env("WINEPREFIX", prefix)

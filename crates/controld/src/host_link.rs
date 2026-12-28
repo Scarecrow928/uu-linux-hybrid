@@ -658,6 +658,22 @@ fn system_group() -> io::Result<u32> {
 }
 
 impl Endpoint<'_> {
+    fn connect(&self) -> io::Result<std::os::unix::net::UnixStream> {
+        // A full Unix listen queue can block before the protocol deadlines start.
+        use socket2::{Domain, SockAddr, Socket, Type};
+        let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+        socket.set_nonblocking(true)?;
+        socket.connect(&SockAddr::unix(self.path)?).map_err(|e| {
+            if e.kind() == io::ErrorKind::WouldBlock {
+                io::Error::new(e.kind(), "hostd 连接队列已满，请稍后重试。")
+            } else {
+                e
+            }
+        })?;
+        socket.set_nonblocking(false)?;
+        Ok(socket.into())
+    }
+
     fn validate(&self, metadata: &fs::Metadata) -> io::Result<()> {
         use std::os::unix::fs::FileTypeExt;
 
@@ -749,7 +765,7 @@ pub fn probe_host() -> io::Result<bool> {
     let Some(endpoint) = authorized_endpoint()? else {
         return Ok(false);
     };
-    let stream = std::os::unix::net::UnixStream::connect(endpoint.path)?;
+    let stream = endpoint.connect()?;
     ping(stream, endpoint.peer)?;
     Ok(true)
 }
@@ -784,7 +800,7 @@ impl HostHelper {
         let Some(endpoint) = authorized_endpoint()? else {
             return Ok(None);
         };
-        let stream = std::os::unix::net::UnixStream::connect(endpoint.path)?;
+        let stream = endpoint.connect()?;
         Self::from_socket(stream, pid, None, endpoint.peer).map(Some)
     }
 
@@ -997,6 +1013,36 @@ mod endpoint_tests {
             io::ErrorKind::PermissionDenied
         );
         assert_eq!(server.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn full_host_queue_cannot_block_startup_or_diagnostics() {
+        use socket2::{Domain, SockAddr, Socket, Type};
+        let scratch = crate::components::test_scratch("busy-host");
+        let path = scratch.0.join("control.sock");
+        let endpoint = Endpoint {
+            path: &path,
+            peer: Peer::Uid(unsafe { libc::geteuid() }),
+            configured_gid: None,
+        };
+        let listener = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        listener.bind(&SockAddr::unix(&path).unwrap()).unwrap();
+        listener.listen(0).unwrap();
+        let first = endpoint.connect().unwrap();
+        assert!(!socket2::SockRef::from(&first).nonblocking().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _ = tx.send(endpoint.connect());
+            });
+            let result = rx.recv_timeout(Duration::from_secs(1));
+            drop(listener);
+            result
+        });
+        assert_eq!(
+            result.unwrap().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]

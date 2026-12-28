@@ -163,13 +163,8 @@ impl Namespace {
         let input = session.input.as_mut().unwrap();
         serde_json::to_writer(&mut *input, grant)?;
         writeln!(input)?;
-        await_signal(
-            session.output.get_ref().as_raw_fd(),
-            "加速网络命名空间未能启动",
-        )?;
-        let mut ready = String::new();
-        session.output.read_line(&mut ready)?;
-        if ready.trim_end() != "namespace_ready" {
+        let ready = session.event(&AtomicBool::new(false), Duration::from_millis(4500))?;
+        if ready != "namespace_ready" {
             return Err("加速网络命名空间未能启动".into());
         }
         let network = fs::read_link(format!("/proc/{}/ns/net", session.worker.id()))?;
@@ -405,6 +400,7 @@ impl Namespace {
             return Err(io::Error::other(reason));
         }
         let deadline = Instant::now() + timeout;
+        let mut line = Vec::new();
         loop {
             if cancel.load(Ordering::Acquire) {
                 return Err(io::ErrorKind::Interrupted.into());
@@ -421,7 +417,9 @@ impl Namespace {
                 revents: 0,
             };
             if self.output.buffer().is_empty() {
-                let result = unsafe { libc::poll(&mut poll, 1, 100) };
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let wait_ms = remaining.as_millis().clamp(1, 100) as i32;
+                let result = unsafe { libc::poll(&mut poll, 1, wait_ms) };
                 if result < 0 {
                     let error = io::Error::last_os_error();
                     if error.kind() == io::ErrorKind::Interrupted {
@@ -433,11 +431,25 @@ impl Namespace {
                     continue;
                 }
             }
-            let mut line = String::new();
-            if self.output.read_line(&mut line)? == 0 {
+            // poll guarantees available bytes, not a full line. Never block
+            // waiting for a delimiter or accept a partial event at EOF.
+            let bytes = self.output.fill_buf()?;
+            if bytes.is_empty() {
                 return Err(io::Error::other("隔离路由引擎已退出"));
             }
-            let line = line.trim_end();
+            let end = bytes.iter().position(|&b| b == b'\n');
+            let n = end.unwrap_or(bytes.len());
+            if line.len() + n > 4096 {
+                return Err(io::Error::other("路由引擎状态消息过长"));
+            }
+            line.extend_from_slice(&bytes[..n]);
+            self.output.consume(n + usize::from(end.is_some()));
+            if end.is_none() {
+                continue;
+            }
+            let line = std::str::from_utf8(&line)
+                .map_err(io::Error::other)?
+                .trim_end();
             let reason = match line {
                 NODE_CONTROL_ENDED => NODE_CONTROL_ENDED_REASON,
                 CAPTURE_FAILED => {
@@ -673,6 +685,40 @@ mod tests {
             network: None,
             metrics: None,
             worker_failure: None,
+        }
+    }
+
+    #[test]
+    fn incomplete_worker_frame_obeys_the_deadline() {
+        let mut session = fixture(
+            Command::new("sh")
+                .args(["-c", "printf session_ready; exec sleep 1"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let error = session
+            .event(&AtomicBool::new(false), Duration::from_millis(150))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(session.worker.try_wait().unwrap().is_none());
+    }
+
+    #[test]
+    fn worker_messages_require_a_newline_and_have_a_size_limit() {
+        for script in ["printf session_ready", "head -c 65536 /dev/zero; echo"] {
+            let mut session = fixture(
+                Command::new("sh")
+                    .args(["-c", script])
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+            assert!(
+                session
+                    .event(&AtomicBool::new(false), Duration::from_secs(2))
+                    .is_err()
+            );
         }
     }
 

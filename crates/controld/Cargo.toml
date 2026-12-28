@@ -17,6 +17,7 @@ openssl = { version = "0.10.82", features = ["vendored"] }
 rc4 = "0.1"
 flate2 = "1"
 libc = "0.2"
+socket2 = "0.6"
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std", "registry"] }
 regex = { version = "1.13.2", default-features = false, features = ["std"] }
