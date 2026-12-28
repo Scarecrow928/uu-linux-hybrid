@@ -45,7 +45,7 @@ enum Mode<'a> {
 pub struct Namespace {
     component_build: i32,
     pub targets: uu_linux_hybrid_hostd::protocol::Targets,
-    _component_lease: Option<std::sync::Arc<fs::File>>,
+    _component_lease: Option<crate::components::Lease>,
     worker: Child,
     uplink: Option<Child>,
     input: Option<ChildStdin>,

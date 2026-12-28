@@ -86,7 +86,7 @@ struct Inventory {
 // Keep both directory descriptors open while unlinking. Never recursively erase
 // user files or follow a substituted link, even for explicit removal.
 struct Directory {
-    root: File,
+    root: DirectoryHandle,
     x64: Option<File>,
     files: Vec<LocalFile>,
 }
@@ -99,23 +99,16 @@ impl Directory {
     fn inspect(path: &Path, exclusive: bool) -> io::Result<Self> {
         let root = open_component_directory(path)?;
         if exclusive {
-            // A concurrent fork may hold the just-released descriptor until exec.
-            // Never block on a live probe or another controller's shared lease.
-            for attempt in 0..=3 {
-                match root.try_lock() {
-                    Ok(()) => break,
-                    Err(std::fs::TryLockError::WouldBlock) if attempt < 3 => {
-                        std::thread::sleep(Duration::from_millis(2))
-                    }
-                    Err(std::fs::TryLockError::WouldBlock) => {
-                        return Err(io::Error::other("组件正在使用，请稍后重试。"));
-                    }
-                    Err(std::fs::TryLockError::Error(error)) => return Err(error),
-                }
-            }
+            root.try_lock().map_err(|err| match err {
+                std::fs::TryLockError::WouldBlock => io::Error::other("组件正在使用，请稍后重试。"),
+                std::fs::TryLockError::Error(error) => error,
+            })?;
         }
         let mut dir = Self {
-            root,
+            root: DirectoryHandle {
+                file: root,
+                locked: exclusive,
+            },
             x64: None,
             files: vec![],
         };
@@ -125,7 +118,7 @@ impl Directory {
                 let Some(handle) = &dir.x64 else { break };
                 handle
             } else {
-                &dir.root
+                &dir.root.file
             };
             if handle.metadata()?.uid() != uid {
                 return Err(invalid("组件目录所有者不符"));
@@ -167,7 +160,7 @@ impl Directory {
     // Listing must not hash every DLL and decode every game catalog. Activation
     // and fallback always check the files and run the engines again.
     fn complete(&self, build: i32) -> bool {
-        let Ok(manifest) = read_manifest(&anchored(&self.root)) else {
+        let Ok(manifest) = read_manifest(&anchored(&self.root.file)) else {
             return false;
         };
         manifest.build == build
@@ -183,7 +176,7 @@ impl Directory {
     }
 
     fn remove(self, path: &Path) -> io::Result<()> {
-        let root = anchored(&self.root);
+        let root = anchored(&self.root.file);
         for file in self.files {
             if let Some(name) = file.name.strip_prefix("x64/") {
                 fs::remove_file(anchored(self.x64.as_ref().unwrap()).join(name))?;
@@ -295,7 +288,7 @@ impl Components {
             let Ok(dir) = Directory::inspect(&item.path, true) else {
                 continue;
             };
-            let Ok(manifest) = check_manifest(&anchored(&dir.root), item.build) else {
+            let Ok(manifest) = check_manifest(&anchored(&dir.root.file), item.build) else {
                 continue;
             };
             if !manifest.files.contains_key("cache.data") {
@@ -824,6 +817,23 @@ mod tests {
         let items = store.inventory().unwrap().items;
         assert_eq!(items.len(), 2);
         assert!(items.iter().all(|item| item.valid));
+    }
+
+    #[test]
+    fn inherited_descriptors_do_not_extend_component_locks() {
+        let root = test_scratch("rollback-lock");
+        let dir = Directory::inspect(&root.0, true).unwrap();
+        // A concurrent child holds the same open file description until exec.
+        let _inherited = dir.root.file.try_clone().unwrap();
+        assert!(pin_directory(&root.0).is_err());
+        drop(dir);
+        let shared = pin_directory(&root.0).unwrap();
+        let _inherited_shared = shared.file.try_clone().unwrap();
+        let other = shared.clone();
+        drop(shared);
+        assert!(Directory::inspect(&root.0, true).is_err());
+        drop(other);
+        Directory::inspect(&root.0, true).unwrap();
     }
 
     #[test]

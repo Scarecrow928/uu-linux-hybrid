@@ -71,7 +71,7 @@ pub struct Component {
     pub build: i32,
     pub directory: PathBuf,
     pub catalog: Option<Arc<catalog::Catalog>>,
-    pub lease: Option<Arc<File>>,
+    pub lease: Option<Lease>,
 }
 
 impl Component {
@@ -106,7 +106,7 @@ impl Component {
             .env("UU_ENGINE_BUILD", self.build.to_string());
     }
 
-    fn load(directory: PathBuf, build: i32, lease: Arc<File>) -> io::Result<Self> {
+    fn load(directory: PathBuf, build: i32, lease: Lease) -> io::Result<Self> {
         // An explicit sample can be incomplete. Pin the files that actually
         // supplied its catalog and engine checks even without a manifest.
         let stamps = X86_FILES
@@ -358,7 +358,7 @@ impl Components {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "尚未安装官方组件"))
     }
 
-    pub fn probe_source(&self) -> io::Result<(PathBuf, Option<Arc<File>>)> {
+    pub fn probe_source(&self) -> io::Result<(PathBuf, Option<Lease>)> {
         // Developer probes also accept an incomplete explicit sample.
         if let Some(path) = &self.override_dir {
             let lease = match pin_directory(path) {
@@ -845,14 +845,37 @@ fn local_build(path: &Path, declared: Option<i32>) -> io::Result<i32> {
     }
 }
 
-fn pin_directory(path: &Path) -> io::Result<Arc<File>> {
+// A concurrent fork can keep the same open file description until exec.
+// Release our lock explicitly as soon as the last user of the copy is done.
+pub struct DirectoryHandle {
+    file: File,
+    locked: bool,
+}
+
+impl Drop for DirectoryHandle {
+    fn drop(&mut self) {
+        if self.locked
+            && let Err(error) = self.file.unlock()
+        {
+            tracing::warn!(%error, "释放组件目录锁失败");
+        }
+    }
+}
+
+pub type Lease = Arc<DirectoryHandle>;
+
+fn pin_directory(path: &Path) -> io::Result<Lease> {
     let lease = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY)
         .open(path)?;
-    lease.try_lock_shared().map_err(io::Error::other)?;
+    lease.try_lock_shared().map_err(io::Error::from)?;
+    let lease = DirectoryHandle {
+        file: lease,
+        locked: true,
+    };
     // A collector could have removed the name before we obtained the lock.
-    let opened = lease.metadata()?;
+    let opened = lease.file.metadata()?;
     let named = path.metadata()?;
     if (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
         return Err(io::ErrorKind::NotFound.into());

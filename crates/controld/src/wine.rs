@@ -131,7 +131,7 @@ impl StartProbe {
 pub struct Client {
     root: PathBuf,
     source: PathBuf,
-    _component_lease: Option<Arc<File>>,
+    _component_lease: Option<crate::components::Lease>,
     cache: Option<Arc<File>>,
 }
 
