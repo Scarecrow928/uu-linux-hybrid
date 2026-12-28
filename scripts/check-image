@@ -42,7 +42,7 @@ for file in compose/compose.*.yaml compose/.env.example compose/config.toml.exam
     cmp "compose/$file" "$tmp/$file"
 done
 # Render exported files without starting a privileged service on the CI host.
-if [[ $runtime == docker ]]; then
+if [[ $runtime == docker ]] || docker compose version >/dev/null 2>&1; then
     export UU_CONTAINER_UID=1021 UU_CONTAINER_GID=1022 UU_LISTEN=127.0.0.1:9876
     for mode in docker podman podman.rootful; do
         docker compose -f "$tmp/compose.$mode.yaml" config --format json >"$tmp/$mode.json"

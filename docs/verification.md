@@ -12,23 +12,24 @@ cargo build --locked --offline -p uu-linux-hybrid-hostd
 cargo build --locked --offline -p uu-linux-hybrid-controld
 scripts/check-product-baseline
 scripts/check-host-recovery
-target/debug/uu-linux-hybrid-controld --check-host-link
+scripts/check-host-listener
+scripts/check-steam-routing
 npm --prefix web run typecheck
 PLAYWRIGHT_CHROMIUM_PATH=/usr/bin/chromium npm --prefix web test -- --workers=1
 ```
 
-- 基线脚本检查首装、损坏组件恢复、管理接口访问保护、设置页字段白名单与配置覆盖、局域网账号限制、SSE、下载中断和停机。组件测试还应覆盖同版本修复、校验失败保留原版、更新时活动会话固定旧版本、未使用版本的安全回收。
-- 用 `cargo test --locked --offline --bin uu-linux-hybrid-controld components::` 验证副本排序、手动启用后重启、同构建替换、删除回退、保留上限、租约释放和启动互斥。只使用临时目录及合成文件。
-- 网页夹具覆盖双窗口 SSE 刷新、最近游戏布局与移除、缓存清理确认、主题切换与构建信息复制、手机端副本管理、清除后保留账号、首装、账号菜单、会话恢复与退出确认、匿名搜索、登录及启停进度。组件或账号查询失败时仍应能停止已有会话。检查未勾选协议时发码不会产生请求、节点换序后仍标记当前线路、分组展开可见原名、切换分组不沿用旧计数，网页加速不显示游戏命中。桌面与手机截图见 `web/test-results`。
+- 基线脚本检查首装、损坏组件恢复、管理接口访问保护、设置页字段白名单与配置覆盖、局域网账号限制、SSE、下载中断和停机。配置异常时检查报错只显示行号和提示，不能回显原文。凭据与配置、密钥或最近游戏记录共用路径时，启动应失败。组件测试还应覆盖同版本修复、校验失败保留原版、更新时活动会话固定旧版本、未使用版本的安全回收。
+- 用 `cargo test --locked --offline --bin uu-linux-hybrid-controld components::` 验证副本排序、手动启用后重启、同构建替换、删除回退、保留上限、租约释放和启动互斥。锁测试用重复的文件描述符模拟子进程继承，检查删除失败后能立即恢复原副本，同时仍保护正在使用的副本。只使用临时目录及合成文件。
+- 网页夹具覆盖双窗口 SSE 刷新、最近游戏布局与移除、缓存清理确认、主题切换与构建信息复制、手机端副本管理、清除后保留账号、首装、账号菜单、会话恢复与退出确认、匿名搜索、登录及启停进度。首次读取账号遇到 409 时，登录按钮应禁用，状态恢复后自动开放。组件或账号查询失败时仍应能停止已有会话。检查未勾选协议时发码不会产生请求、节点换序后仍标记当前线路、分组展开可见原名、切换分组不沿用旧计数，网页加速不显示游戏命中。桌面与手机截图见 `web/test-results`。
 - 支持用户凭据的 systemd 环境另跑 `cargo test --locked --offline credential_survives_reopen_without_plaintext_on_disk -- --ignored`。容器用临时目录验证重建、迁移和错误密钥保留密文。禁止拿用户唯一的数据卷做破坏性测试。
 
 ### 隔离网络回归
 
-构建后以普通用户运行上面的 `target/debug/uu-linux-hybrid-controld --check-host-link`。需要支持用户命名空间的 Linux、可读写的 `/dev/net/tun`、unshare、iproute2 和 nftables。无需登录、安装 hostd 或连接官方节点。
+`scripts/check-steam-routing` 最后会执行宿主链路检查，也可单独运行 `target/debug/uu-linux-hybrid-controld --check-host-link`。需要支持用户命名空间的 Linux、可读写的 `/dev/net/tun`、unshare、iproute2 和 nftables。无需登录、安装 hostd 或连接官方节点。
 
 [测试入口](../crates/controld/src/host_link.rs) 自动创建隔离网络、本地 DNS 和合成引擎。激活后检查 `route.example` 解析到 `198.51.100.17`，并通过 TUN 收发 UDP 42000 回显。带 EDNS 填充的 4140 字节查询和应答应完整转发。`retry.example` 的首选解析器返回 SERVFAIL，必须由备用解析器返回 127.0.0.3。辅助进程被杀后，先检查旧网卡仍在时 DNS 已恢复且网卡和租约仍保留，再检查完整清理。启动中断在激活前测试。模拟同名网卡替换时，清理程序应保留替代网卡和租约，待替代网卡移除后再完成清理。其余场景覆盖正常停止、控制连接断开、引擎退出和辅助进程被杀。退出码为 0 表示全部通过。
 
-[强杀恢复检查](../scripts/check-host-recovery) 用普通用户运行 `scripts/check-host-recovery [hostd 路径]`。默认使用 debug 构建。在独立用户、挂载和网络命名空间中，用临时 `/run`、`/etc` 和 Unix 套接字对驱动真实的 `hostd serve`。先占用整段网络标记，确认 hostd 在写入租约前拒绝接入。再制造同名表冲突，确认激活失败后原表仍在。双出口测试中，强杀 hostd 时保留工作进程和策略规则，复用原 DNS、普通 UDP 和已连接 UDP 套接字，并新建 TCP 连接。都应恢复直连。跳过停机清理，退出工作进程，下一次建链应先收回旧租约。最后与初始网络状态对比。真实套接字授权和 systemd 的 `ExecStopPost` 需[单独验收](#systemd-授权与回滚)。
+[强杀恢复检查](../scripts/check-host-recovery) 用普通用户运行 `scripts/check-host-recovery [hostd 路径]`。默认使用 debug 构建。在独立用户、挂载和网络命名空间中，用临时 `/run`、`/etc` 和 Unix 套接字对驱动真实的 `hostd serve`。分别在接入网段内设置 /32 路由、占用整段网络标记，确认 hostd 在写入租约前拒绝接入。再制造同名表冲突，确认激活失败后原表仍在。双出口测试中，先确认已打标的 DNS 请求仍由原解析器应答。强杀 hostd 时保留工作进程和策略规则，复用原 DNS、普通 UDP 和已连接 UDP 套接字，并新建 TCP 连接。都应恢复直连。跳过停机清理，退出工作进程，下一次建链应先收回旧租约。最后与初始网络状态对比。真实套接字授权和 systemd 的 `ExecStopPost` 需[单独验收](#systemd-授权与回滚)。
 
 ### 独立监听回归
 
@@ -134,7 +135,7 @@ podman image inspect --format '{{.Digest}} {{index .Labels "org.opencontainers.i
 
 运行 `scripts/check-compose 本地镜像名 [测试端口]`，默认端口为 38765。脚本从镜像导出 Podman 控制端配置，使用空通信目录和临时数据，验证 TOML 监听、环境变量覆盖、健康检查、重建、目录归属、缓存保留、密钥复用、独立密钥、禁用持久化和异常输入。不会接入宿主或登录。
 
-`scripts/check-image` 核对镜像内三份 Compose 文件和两个模板。Docker 下还会渲染配置，验证 Docker 同时启动两个服务、Podman 各自只启动一个服务、两份 hostd 配置一致，并检查身份映射、能力、设备、安全选项和只读通信目录。只解析配置，不在 CI 启动宿主网络服务。
+`scripts/check-image` 核对镜像内三份 Compose 文件和两个模板。使用 Docker，或本机另装了 Docker Compose 插件时，还会渲染配置，验证 Docker 同时启动两个服务、Podman 各自只启动一个服务、两份 hostd 配置一致，并检查身份映射、能力、设备、安全选项和只读通信目录。只解析配置，不在 CI 启动宿主网络服务。
 
 在隔离虚拟机按[双容器部署](../compose/README.md)分别启动两种组合。不要同时启动。验收顺序如下。
 
