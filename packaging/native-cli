@@ -1,0 +1,294 @@
+#!/bin/bash
+set -euo pipefail
+
+usage() {
+    cat <<'EOF'
+用法  uu-linux-hybrid [命令]
+
+  enable     授权当前用户，登录自启
+  disable    停止服务并撤销授权，保留数据
+  start      启动服务
+  stop       停止服务和加速，保留授权
+  restart    重启服务，中断加速
+  status     查看状态
+  purge      撤销授权并永久删除个人数据
+EOF
+}
+
+fail() { echo "$*" >&2; exit 1; }
+if (( $# > 1 )); then usage >&2; exit 2; fi
+action=${1-status}
+case "$action" in
+    -h|--help) usage; exit 0 ;;
+    enable|disable|start|stop|restart|status|purge) ;;
+    *) usage >&2; exit 2 ;;
+esac
+(( EUID != 0 )) || fail '请用普通用户运行。'
+
+user=$(id -un)
+group=uu-linux-hybrid
+socket=$group-hostd.socket
+unit=$group.service
+
+# The group database and the running user manager can disagree until logout.
+read_access() {
+    local gid members name pid
+    member=false
+    others=false
+    effective=unknown
+    if ! record=$(getent group "$group"); then member=unknown; return; fi
+    IFS=: read -r _ _ gid members <<< "$record"
+    local -a names
+    IFS=, read -ra names <<< "$members"
+    for name in "${names[@]}"; do
+        if [[ $name == "$user" ]]; then member=true; else others=true; fi
+    done
+    pid=$(systemctl show "user@$EUID.service" -p MainPID --value 2>/dev/null) || return 0
+    if [[ $pid =~ ^[1-9][0-9]*$ && -r /proc/$pid/status ]]; then
+        if grep -Eq "^Groups:.*[[:space:]]$gid([[:space:]]|$)" "/proc/$pid/status"; then
+            effective=true
+        elif [[ $? == 1 ]]; then
+            effective=false
+        fi
+    fi
+}
+
+# Keep the load state separate: even a masked unit can still be active.
+unit_info() {
+    local state key value load=unknown active=unknown startup=unknown
+    if state=$(systemctl "$@" -p LoadState -p ActiveState -p UnitFileState 2>/dev/null); then
+        while IFS='=' read -r key value; do
+            case "$key" in
+                LoadState) load=$value ;;
+                ActiveState) active=$value ;;
+                UnitFileState) startup=$value ;;
+            esac
+        done <<< "$state"
+    fi
+    echo "$load $active $startup"
+}
+
+read_service() {
+    read -r user_load service _ < <(unit_info --user show "$unit")
+}
+
+read_state() {
+    read_access
+    read -r host_load host_state boot < <(unit_info show "$socket")
+    read_service
+}
+
+snapshot() {
+    printf '%s\n' "$record" "$effective" "$host_load" "$host_state" "$boot" "$user_load" "$service"
+}
+
+describe() {
+    case "$1" in
+        not-found) echo 未安装 ;;
+        masked)
+            if [[ $2 == active ]]; then echo '已屏蔽，仍在运行'; else echo 已屏蔽; fi ;;
+        loaded)
+            case "$2" in
+                active) echo 运行中 ;;
+                failed) echo 运行失败 ;;
+                inactive) echo 未运行 ;;
+                *) echo "状态切换中（$2）" ;;
+            esac ;;
+        *) echo 无法读取 ;;
+    esac
+}
+
+status() {
+    local auth socket_status
+    case "$member:$effective" in
+        true:true) auth=已授权 ;;
+        true:false) auth=已授权，尚未生效 ;;
+        false:true) auth=已撤销，旧会话仍有权限 ;;
+        false:false) auth=未授权 ;;
+        unknown:*) auth=找不到授权组 ;;
+        *) auth=无法确认当前会话权限 ;;
+    esac
+    printf 'UU Linux Hybrid\n\n  当前用户    %s\n  用户授权    %s\n' "$user" "$auth"
+    socket_status=$(describe "$host_load" "$host_state")
+    if [[ $host_load == loaded ]]; then
+        case "$boot" in
+            enabled) socket_status+=' · 开机自启' ;;
+            enabled-runtime) socket_status+=' · 仅本次开机' ;;
+            disabled) socket_status+=' · 不自启' ;;
+        esac
+    fi
+    printf '  宿主套接字  %s\n  控制服务    %s\n' "$socket_status" "$(describe "$user_load" "$service")"
+    if [[ $host_load == not-found || $user_load == not-found || $member == unknown ]]; then
+        echo '请检查原生包和 systemd 单元。'
+    elif [[ $user_load == masked ]]; then
+        echo "如需恢复，运行 systemctl --user unmask $unit"
+    elif [[ $host_load == masked ]]; then
+        echo "查看详情请运行 systemctl status $socket"
+    elif [[ $user_load != loaded || $host_load != loaded || $effective == unknown ]]; then
+        echo '无法确认服务状态，请在本机登录后检查 systemd。'
+    elif [[ $member != "$effective" ]]; then
+        echo '请注销全部会话并重新登录。'
+    elif [[ $member == false || $boot != enabled || $host_state != active ]]; then
+        if [[ $action == status ]]; then echo '启用服务请运行 uu-linux-hybrid enable'; fi
+    elif [[ $service == inactive ]]; then
+        echo '启动服务请运行 uu-linux-hybrid start'
+    elif [[ $service == failed ]]; then
+        echo "查看详情请运行 systemctl --user status $unit"
+    fi
+}
+
+# Serialize changes with package removal and with other CLI instances.
+lock_changes() {
+    exec 9</usr/local
+    flock -n 9 || fail '已有服务管理或卸载任务，请稍后重试。'
+}
+
+check_access() {
+    [[ $member != unknown && $effective != unknown ]] || fail '无法确认权限，请运行 uu-linux-hybrid status'
+    [[ $member == true ]] || fail '未授权，请先运行 uu-linux-hybrid enable'
+    [[ $effective == true ]] || fail '授权尚未生效，请注销全部会话并重新登录。'
+    [[ $user_load == loaded && $host_load == loaded && $host_state == active ]] ||
+        fail '服务未就绪，请运行 uu-linux-hybrid status'
+}
+
+if [[ $action == status ]]; then
+    read_state
+    status
+    if (( $# == 0 )); then echo; usage; fi
+    exit 0
+fi
+
+if [[ $action == start || $action == stop || $action == restart ]]; then
+    lock_changes
+    if [[ $action == stop ]]; then
+        # Let the user stop their service even when hostd or the group is missing.
+        systemctl --user stop "$unit"
+    else
+        read_state
+        check_access
+        systemctl --user "$action" "$unit"
+    fi
+    read_service
+    if [[ $action == stop ]]; then
+        [[ $service == inactive || $service == failed ]] || fail '无法确认控制服务已停止。'
+        echo '控制服务已停止。'
+    else
+        [[ $service == active ]] || fail "控制服务未启动，请运行 systemctl --user status $unit"
+        if [[ $action == restart ]]; then echo '控制服务已重启。'; else echo '控制服务已启动。'; fi
+    fi
+    exit 0
+fi
+
+check_setup() {
+    local path gid primary state
+    for path in /usr/local/lib/$group/hostd.state /etc/systemd/system/{"$socket","$group-hostd@.service"}; do
+        [[ ! -e $path && ! -L $path ]] || fail "检测到外部安装 $path，请先核对 hostd 的归属。"
+    done
+    [[ $member != unknown && $effective != unknown && $host_load == loaded &&
+       ( $user_load == loaded || $user_load == masked ) ]] ||
+        fail '无法更改授权，请运行 uu-linux-hybrid status'
+    for state in "$host_state" "$service"; do
+        case "$state" in
+            active|inactive|failed) ;;
+            *) fail '服务正在切换状态，请稍后重试。' ;;
+        esac
+    done
+    case "$boot" in
+        enabled|enabled-runtime|disabled) ;;
+        *) fail "无法确认套接字状态，请运行 systemctl status $socket" ;;
+    esac
+    IFS=: read -r _ _ gid _ <<< "$record"
+    primary=$(getent passwd | awk -F: -v gid="$gid" '$4 == gid {print $1}')
+    [[ -z $primary ]] || fail "$group 已用作主组，请先由管理员检查。"
+}
+
+# Preview and run the same argument vectors. Never evaluate shell strings.
+apply=false
+changes=false
+needs_sudo=false
+step() {
+    if $apply; then
+        "$@" || fail "执行失败：$*"
+    else
+        if ! $changes; then echo '将执行以下命令'; fi
+        changes=true
+        if [[ $1 == sudo ]]; then needs_sudo=true; fi
+        printf '  %q' "$1"
+        printf ' %q' "${@:2}"
+        echo
+    fi
+}
+
+plan() {
+    if [[ $action == enable ]]; then
+        if ! $member; then step sudo usermod -aG "$group" "$user"; fi
+        if [[ $boot != enabled ]]; then step sudo systemctl enable "$socket"; fi
+        if [[ $host_state != active ]]; then step sudo systemctl start "$socket"; fi
+        if $effective && [[ $user_load == loaded && $service != active ]]; then
+            step systemctl --user start "$unit"
+        fi
+    else
+        if [[ $service == active ]]; then step systemctl --user stop "$unit"; fi
+        if $member; then
+            if ! $others; then
+                if [[ $host_state == active ]]; then step sudo systemctl stop "$socket"; fi
+                if [[ $boot == enabled* ]]; then step sudo systemctl disable "$socket"; fi
+            fi
+            step sudo gpasswd -d "$user" "$group"
+        fi
+    fi
+}
+
+read_state
+check_setup
+if [[ $action == enable ]]; then
+    if [[ $user_load == masked ]]; then
+        echo "授权 $user，控制服务保持屏蔽。"
+    else
+        echo "授权 $user，登录时自动启动服务。"
+    fi
+else
+    echo "停止服务和加速，撤销 $user 的授权。"
+    if $others; then echo '另有授权用户，保留宿主套接字。'; fi
+    if [[ $action == purge ]]; then
+        control=$(dirname "$(realpath "$0")")/uu-linux-hybrid-controld
+        "$control" --preview-purge
+    else
+        echo '保留个人数据。'
+    fi
+fi
+plan
+if [[ $action == purge ]]; then step "$control" --purge; fi
+if $changes; then
+    if $needs_sudo; then echo '需要 sudo 权限。'; fi
+    read -r -p '继续？[y/N] ' answer || exit 1
+    [[ $answer == [yY] ]] || { echo '已取消。'; exit 0; }
+    lock_changes
+    before=$(snapshot)
+    read_state
+    check_setup
+    [[ $before == "$(snapshot)" ]] ||
+        fail '授权或服务状态已变化，请重新确认。'
+    stop_socket=false
+    if [[ $action != enable ]] && $member && ! $others; then stop_socket=true; fi
+    apply=true
+    plan
+    read_state
+    if [[ $action == enable ]]; then
+        [[ $member == true && $boot == enabled && $host_state == active ]] || fail '未能确认授权或宿主套接字状态。'
+        if [[ $effective == true && $user_load == loaded && $service != active ]]; then
+            fail '控制服务未启动，请运行 uu-linux-hybrid status'
+        fi
+    else
+        [[ $member == false && ( $service == inactive || $service == failed ) ]] ||
+            fail '无法确认服务已停止并撤销授权。'
+        if $stop_socket && [[ $boot != disabled || ( $host_state != inactive && $host_state != failed ) ]]; then
+            fail '无法确认宿主套接字已停用。'
+        fi
+        if [[ $action == purge ]]; then step "$control" --purge; fi
+    fi
+    echo '操作完成。'
+else
+    echo '无需更改。'
+fi
+status

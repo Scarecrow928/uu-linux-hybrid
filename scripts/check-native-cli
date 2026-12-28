@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Run the native CLI against a disposable group database and simulated systemd."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+# PATH contains only these stubs and the read-only tools the CLI needs.
+STUB = r'''#!/bin/bash
+set -eu
+case ${0##*/} in
+getent)
+    if [[ $1 == passwd ]]; then
+        if [[ -f primary ]]; then echo "other:x:123:$GID::/:/bin/bash"; fi
+    else
+        [[ -e members ]] || exit 2
+        echo "uu-linux-hybrid:x:$GID:$(<members)"
+    fi ;;
+systemctl)
+    scope=host
+    if [[ $1 == --user ]]; then scope=user; shift; fi
+    if [[ $1 == show ]]; then
+        if [[ $2 == user@* ]]; then echo "$MANAGER"; exit; fi
+        [[ ! -e "$scope.broken" ]] || exit 1
+        echo "UnitFileState=$(<"$scope.boot")"
+        echo "LoadState=$(<"$scope.load")"
+        echo "ActiveState=$(<"$scope.state")"
+    else
+        [[ $scope == user || ${PRIVILEGED:-} == 1 ]]
+        echo "$scope $*" >> actions
+        if [[ ! -f unchanged ]]; then
+            case $1 in
+                start|restart) echo active > "$scope.state" ;;
+                stop) echo inactive > "$scope.state" ;;
+                enable|disable) echo "${1}d" > "$scope.boot" ;;
+                *) exit 1 ;;
+            esac
+        fi
+    fi ;;
+sudo)
+    if [[ -e denied ]]; then exit 1; fi
+    case "$1 $2" in
+        "usermod -aG") echo "$3 $4" >> actions; echo "$4" > members ;;
+        "gpasswd -d") echo "$3 removed" >> actions; echo "${REMAINING:-}" > members ;;
+        *) PRIVILEGED=1 "$@" ;;
+    esac ;;
+flock)
+    [[ ! -e busy ]] || exit 1
+    if [[ -e changed ]]; then echo active > host.state; fi ;;
+uu-linux-hybrid-controld)
+    echo "$1" >> actions
+    [[ $1 != --preview-purge || ! -e unsafe ]] ;;
+*) exit 1 ;;
+esac
+'''
+
+
+def check(root):
+    if not os.getgroups():
+        raise SystemExit("需要至少一个附加组来模拟生效的权限")
+    user = subprocess.check_output(["id", "-un"], text=True).strip()
+    active = os.getgroups()[0]
+    inactive = next(gid for gid in range(1, 65536) if gid not in os.getgroups())
+    cli = root / "uu-linux-hybrid"
+    shutil.copy("packaging/native-cli", cli)
+    for tool in ["cat", "id", "awk", "grep", "realpath", "dirname"]:
+        (root / tool).symlink_to(shutil.which(tool))
+    for tool in ["sudo", "systemctl", "getent", "flock", "uu-linux-hybrid-controld"]:
+        (root / tool).write_text(STUB)
+        (root / tool).chmod(0o755)
+
+    def put(name, value=""):
+        (root / name).write_text(value)
+
+    def run(*args, answer="", ok=True, actions=(), **options):
+        put("actions")
+        env = dict(PATH=str(root), GID=str(gid), MANAGER=str(os.getpid()), **options)
+        r = subprocess.run([cli, *args], env=env, cwd=root, text=True, timeout=5,
+                           input=answer, capture_output=True)
+        output = r.stdout + r.stderr
+        assert (r.returncode == 0) == ok, (args, output)
+        actual = (root / "actions").read_text().splitlines()
+        assert actual == list(actions), (args, actual, output)
+        return output
+
+    gid = inactive
+    unit = "uu-linux-hybrid.service"
+    socket = "uu-linux-hybrid-hostd.socket"
+    start, stop = f"user start {unit}", f"user stop {unit}"
+    remove = f"{user} removed"
+    for arg in ("-h", "--help"):
+        assert "purge" in run(arg)
+    for args in [("bad",), ("purge", "extra")]:
+        run(*args, ok=False)
+    for scope in ["host", "user"]:
+        put(scope + ".load", "loaded")
+        put(scope + ".boot", "disabled" if scope == "host" else "static")
+        put(scope + ".state", "inactive")
+    put("members")
+    assert "用法" in run() and "用法" not in run("status")
+    assert "enable" in run("start", ok=False)
+    for answer in ["n", "", "yes"]:
+        assert "sudo usermod" in run("enable", answer=answer+"\n")
+    run("enable", ok=False)
+    for fault in ["primary", "denied", "busy", "changed"]:
+        put(fault)
+        run("enable", ok=False, answer="y\n")
+        (root / fault).unlink()
+    put("host.state", "inactive")
+    assert "重新登录" in run("enable", answer="y\n", actions=[
+        f"uu-linux-hybrid {user}", f"host enable {socket}", f"host start {socket}"])
+    assert "重新登录" in run("restart", ok=False)
+    gid = active
+    run("enable", answer="Y\n", actions=[start])
+    assert "无需更改" in run("enable")
+    run("restart", actions=[f"user restart {unit}"])
+    put("host.broken")
+    assert "无法读取" in run("status")
+    run("stop", actions=[stop])
+    run("start", ok=False)
+    (root / "host.broken").unlink()
+    put("user.load", "masked")
+    assert "屏蔽" in run("enable")
+    run("start", ok=False)
+    put("user.load", "loaded")
+    put("unchanged")
+    run("start", ok=False, actions=[start])
+    (root / "unchanged").unlink()
+    run("start", actions=[start])
+    put("members", user + ",other")
+    run("disable", answer="y\n", actions=[stop, remove], REMAINING="other")
+    assert "已撤销" in run("status")
+    run("start", ok=False)
+    run("disable")
+    put("members", user)
+    put("user.state", "active")
+    put("unsafe")
+    run("purge", ok=False, answer="y\n", actions=["--preview-purge"])
+    (root / "unsafe").unlink()
+    run("purge", answer="n\n", actions=["--preview-purge"])
+    # systemctl may report success without changing the observed state.
+    put("unchanged")
+    run("purge", answer="y\n", ok=False, actions=["--preview-purge", stop,
+        f"host stop {socket}", f"host disable {socket}", remove])
+    (root / "unchanged").unlink()
+    put("members", user)
+    run("purge", answer="y\n", actions=["--preview-purge", stop, f"host stop {socket}",
+                                       f"host disable {socket}", remove, "--purge"])
+    gid = inactive
+    assert "uu-linux-hybrid start" not in run("disable")
+    put("host.load", "not-found")
+    (root / "members").unlink()
+    assert "未安装" in run("status")
+    run("stop", actions=[stop])
+    print("通过授权、启停、撤权、清理、并发变化及异常状态检查。")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="uu-cli-") as tmp:
+        check(Path(tmp))

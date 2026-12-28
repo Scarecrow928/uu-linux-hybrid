@@ -44,22 +44,31 @@ sudo make install
 sudo systemd-sysusers /usr/local/lib/sysusers.d/uu-linux-hybrid.conf
 sudo systemctl daemon-reload
 systemctl --user daemon-reload
-uu-linux-hybrid-helper install
+uu-linux-hybrid enable
 ```
 
-[原生 helper](../packaging/native-helper) 需要 Bash、sudo、shadow、util-linux 和 systemd。以需要授权的普通用户运行，确认后按需调用 sudo。已经配置好的项目会跳过，失败后可以直接重试。
+[原生命令行](../packaging/native-cli) 需要 Bash、sudo、shadow、util-linux 和 systemd。用普通用户运行 `uu-linux-hybrid` 查看状态和用法。`-h` 和 `--help` 只显示帮助。
 
-用户服务由软件包的 `default.target.wants` 链接拉起，`ConditionGroup` 只允许授权组成员启动。无需单独 enable。首次加入 `uu-linux-hybrid` 组后，注销全部会话并重新登录，控制端将自动启动。运行 `uu-linux-hybrid-helper status` 查看账号授权、用户管理器的实际组权限和两个单元的状态。如果启用了 linger，用户管理器可能一直未重启，可保存工作后重启电脑。
+| 命令 | 作用 |
+| --- | --- |
+| `enable` | 加入授权组，启用宿主套接字。当前会话已有权限时立即启动控制端 |
+| `start`、`stop`、`restart` | 只操作当前用户的控制端，无需 sudo。停止和重启会中断当前加速，保留登录自启 |
+| `status` | 查看当前授权、会话权限和两个单元的状态 |
+| `disable`、`purge` | 撤销授权，个人数据处理见[停止与卸载](#停止与卸载) |
 
-只安装 hostd 时没有原生 helper。创建组并刷新系统单元后，手动执行 `sudo usermod -aG uu-linux-hybrid "$(id -un)"` 和 `sudo systemctl enable --now uu-linux-hybrid-hostd.socket`。
+授权、撤权和清理会先列出操作，确认后按需调用 sudo。启用和停用可重复执行。用户服务由软件包的 `default.target.wants` 链接拉起，`ConditionGroup` 只允许授权组成员启动，无需另行执行 `systemctl --user enable`。手动屏蔽的单元会保留屏蔽设置。
+
+首次授权后，注销全部会话并重新登录。如果 `status` 仍提示需要重新登录，可能是 linger 让用户管理器一直保持运行。可保存工作后重启电脑。
+
+只安装 hostd 时没有原生命令行。创建组并刷新系统单元后，手动执行 `sudo usermod -aG uu-linux-hybrid "$(id -un)"` 和 `sudo systemctl enable --now uu-linux-hybrid-hostd.socket`。
 
 打开 [本机控制页](http://127.0.0.1:8787/)。监听地址和数据目录见 [原生配置](configuration.md)。
 
 ### 停止与卸载
 
-手动安装先运行 `uu-linux-hybrid-helper uninstall`。它会停止当前用户的控制端，撤销当前用户的组授权。还有其他授权用户时会保留系统套接字，此时请保留共享安装。旧会话的组权限在注销后失效。
+手动安装的用户在卸载前先运行 `uu-linux-hybrid disable`。它会停止当前用户的控制端，撤销当前用户的组授权，保留个人数据。还有其他授权用户时会保留系统套接字，此时请保留共享安装。旧会话的组权限在注销后失效。
 
-如需删除个人数据，在移除程序前用普通用户运行 `uu-linux-hybrid-helper purge`，核对路径和占用后确认。它同时撤销授权，清除默认 XDG 位置的托管组件、图片、整个项目 Wine 前缀、最近游戏、登录凭据和配置文件。外部密钥、未知组件文件及部分锁文件会保留。自定义目录请手动处理。
+如需删除个人数据，在移除程序前用普通用户运行 `uu-linux-hybrid purge`，核对路径和占用后确认。它同时撤销授权，清除默认 XDG 位置的托管组件、图片、整个项目 Wine 前缀、最近游戏、登录凭据和配置文件。外部密钥、未知组件文件及部分锁文件会保留。自定义目录请手动处理。
 
 手动安装且无人使用时，从源码根目录执行以下命令。系统组、配置、组件和账号数据会保留。
 
@@ -79,26 +88,26 @@ systemctl --user daemon-reload
 
 ```sh
 sudo pacman -U ./uu-linux-hybrid-bin-[0-9]*-x86_64.pkg.tar.zst
-uu-linux-hybrid-helper install
+uu-linux-hybrid enable
 ```
 
-按提示注销再登录，到 [本机控制页](http://127.0.0.1:8787/) 运行离线自检。检查授权用 `uu-linux-hybrid-helper status`。
+按提示注销再登录，到 [本机控制页](http://127.0.0.1:8787/) 运行离线自检。检查授权用 `uu-linux-hybrid status`。
 
-升级前停止加速，执行 `systemctl --user stop uu-linux-hybrid.service`。升级后再次运行 `uu-linux-hybrid-helper install` 即可补齐未启动的服务。
+升级前执行 `uu-linux-hybrid stop`。升级后运行 `uu-linux-hybrid start`。
 
-直接用 `sudo pacman -Rns uu-linux-hybrid-bin` 或 `sudo pacman -Rns uu-linux-hybrid` 卸载。卸载会停止本机所有使用该包的会话、回滚网络、禁用系统套接字并移除专属组的本地成员。保留系统组和个人数据。仅取消当前用户授权时使用 `uu-linux-hybrid-helper uninstall`。清除个人数据见[停止与卸载](#停止与卸载)。
+直接用 `sudo pacman -Rns uu-linux-hybrid-bin` 或 `sudo pacman -Rns uu-linux-hybrid` 卸载。卸载会停止本机所有使用该包的会话、回滚网络、禁用系统套接字并移除专属组的本地成员。保留系统组和个人数据。仅取消当前用户授权时使用 `uu-linux-hybrid disable`。清除个人数据见[停止与卸载](#停止与卸载)。
 
 ## Debian 13
 
-支持 amd64，安装前启用 i386 并更新 APT 索引，见 [README](../README.md#原生软件包)。包依赖系统 Wine、wine32 和 i386 libpcap。安装不会自动授权，用普通用户运行 `uu-linux-hybrid-helper install`，按提示注销再登录。
+支持 amd64，安装前启用 i386 并更新 APT 索引，见 [README](../README.md#原生软件包)。包依赖系统 Wine、wine32 和 i386 libpcap。安装不会自动授权，用普通用户运行 `uu-linux-hybrid enable`，按提示注销再登录。
 
-升级前停止加速，执行 `systemctl --user stop uu-linux-hybrid.service`，用 `sudo apt install ./新版文件名.deb` 安装，再运行 `uu-linux-hybrid-helper install`。本地安装不添加软件源。
+升级前执行 `uu-linux-hybrid stop`，用 `sudo apt install ./新版文件名.deb` 安装，再运行 `uu-linux-hybrid start`。本地安装不添加软件源。
 
-卸载用 `sudo apt remove uu-linux-hybrid`。会停止使用该包的加速服务并撤销组成员资格。即使用 `apt purge` 也保留个人数据、系统组和 i386 架构。需要删除个人数据时，卸载前运行 `uu-linux-hybrid-helper purge`。
+卸载用 `sudo apt remove uu-linux-hybrid`。会停止使用该包的加速服务并撤销组成员资格。即使用 `apt purge` 也保留个人数据、系统组和 i386 架构。需要删除个人数据时，卸载前运行 `uu-linux-hybrid purge`。
 
 ## 发行版打包
 
-用普通用户完成构建，指定 `PREFIX=/usr` 和包管理器的临时根目录。安装规则只复制文件。创建组、刷新单元和卸载由目标发行版管理，使用者按需运行 helper 授权。下表是 Makefile 的通用布局。两种原生包另带 `libexec/uu-linux-hybrid-remove`，由 Arch 的 ALPM 钩子或 Debian 的 prerm 在移除程序前执行。
+用普通用户完成构建，指定 `PREFIX=/usr` 和包管理器的临时根目录。安装规则只复制文件。创建组、刷新单元和卸载由目标发行版管理，使用者按需运行 `uu-linux-hybrid enable` 授权。下表是 Makefile 的通用布局。两种原生包另带 `libexec/uu-linux-hybrid-remove`，由 Arch 的 ALPM 钩子或 Debian 的 prerm 在移除程序前执行。
 
 ```sh
 make DESTDIR="${pkgdir:?请指定包暂存目录}" PREFIX=/usr install
@@ -106,7 +115,7 @@ make DESTDIR="${pkgdir:?请指定包暂存目录}" PREFIX=/usr install
 
 | 相对于 PREFIX 的路径 | 安装内容 |
 | --- | --- |
-| `bin/` | `uu-linux-hybrid-controld`、`uu-linux-hybrid-helper` |
+| `bin/` | `uu-linux-hybrid-controld`、`uu-linux-hybrid` |
 | `lib/systemd/user/` | `uu-linux-hybrid.service` 和 `default.target.wants/` 下的相对链接 |
 | `libexec/` | `uu-linux-hybrid-hostd` |
 | `lib/systemd/system/` | `uu-linux-hybrid-hostd.socket` 和 `uu-linux-hybrid-hostd@.service` |

@@ -80,28 +80,26 @@ sudo apt install ./uu-linux-hybrid_*_amd64.deb
 
 #### 启停
 
-容器版的两个服务都由 [Compose](compose/) 管理，无需运行下面的 helper。
+容器版用 [Compose](compose/) 管理，跳过这一步。
 
-原生包安装后，服务默认未启动，需要对当前用户授权、启用登录自启动，脚本会事先`[y/N]`确认：
-
-```bash
-uu-linux-hybrid-helper install
-```
-
-install 会将用户加入 `uu-linux-hybrid` 组，用户需注销重登陆。
-
-停止、清除授权：
+原生包安装后，用普通用户执行：
 
 ```bash
-# 撤销授权，停止服务，保留个人数据
-uu-linux-hybrid-helper uninstall
-
-# 检查服务状态
-uu-linux-hybrid-helper status
-
-# 撤销授权并清除组件、缓存、配置和登录信息
-uu-linux-hybrid-helper purge
+uu-linux-hybrid enable
 ```
+
+确认后会把当前用户加入 `uu-linux-hybrid` 组。第一次授权需要注销再登录。
+
+直接运行 `uu-linux-hybrid`，可以看到当前状态和用法。
+
+```bash
+uu-linux-hybrid stop     # 停止服务，保留授权
+uu-linux-hybrid start    # 启动服务
+uu-linux-hybrid restart  # 修改配置后重启
+uu-linux-hybrid status   # 查看状态
+```
+
+取消授权，运行 `uu-linux-hybrid disable`。清理组件、缓存、配置和登录信息，卸载前运行 `uu-linux-hybrid purge`。
 
 #### 进入页面
 
@@ -130,13 +128,13 @@ sudo make install
 
 ### Run
 
-手动安装后，先让 systemd 读取新配置，再用普通用户运行 helper。
+手动安装后，先让 systemd 读取新配置，再用普通用户启用服务。
 
 ```bash
 sudo systemd-sysusers /usr/local/lib/sysusers.d/uu-linux-hybrid.conf
 sudo systemctl daemon-reload
 systemctl --user daemon-reload
-uu-linux-hybrid-helper install
+uu-linux-hybrid enable
 ```
 
 [手动构建安装](docs/manual-install.md) · [原生配置](docs/configuration.md) · [项目架构](docs/project.md)
