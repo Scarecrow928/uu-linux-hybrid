@@ -306,6 +306,28 @@ test('宿主授权异常时概览显示异常并可打开调试页', async ({ pa
   await expect(page).toHaveURL(/#debug$/)
 })
 
+test('首次账号状态未知时禁用登录，恢复后再开放', async ({ page }) => {
+  await fixture(page)
+  // Keep SSE open and idle, so only the failed status read triggers a retry.
+  await page.addInitScript(() => {
+    Object.defineProperty(window, 'EventSource', { value: class extends EventTarget {
+      readyState = 1
+      close() {}
+    } })
+  })
+  let busy = true
+  await page.route('**/api/account/status', route => busy
+    ? route.fulfill({ status: 409, body: '正在处理上一项操作' })
+    : route.fallback())
+  await page.goto('/')
+  await expect(page.getByRole('heading', { name: '暂无加速会话' })).toBeVisible()
+  const login = page.getByRole('button', { name: '登录', exact: true })
+  await expect(page.getByRole('alert')).toContainText('账号状态可能已过期')
+  await expect(login).toBeDisabled()
+  busy = false
+  await expect(login).toBeEnabled()
+})
+
 test('普通查询超时后仍可重新读取状态', async ({ page }) => {
   await fixture(page)
   let recover: () => void = () => {}

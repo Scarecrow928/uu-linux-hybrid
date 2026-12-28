@@ -24,10 +24,10 @@ export const componentTaskLabel = computed(() => components.value?.update_stage 
 export const sessionBusy = computed(() => Boolean(activity.value || pendingGame.value || stopping.value))
 export const canUpdateComponents = computed(() => Boolean(servicePhase.value === 'online' && components.value?.managed &&
   !componentBusy.value && !service.value?.stopping))
-export const canLogIn = computed(() => installed.value && Boolean(service.value?.account_enabled && !service.value.stopping &&
-  !account.value?.restoring))
-export const canRestoreAccount = computed(() => installed.value && Boolean(account.value?.can_retry_restore &&
-  !account.value.restoring && !service.value?.stopping))
+export const canLogIn = computed(() => installed.value && servicePhase.value === 'online' &&
+  !stateErrors.value['账号'] && service.value?.account_enabled === true && !service.value.stopping &&
+  account.value?.authenticated === false && !account.value.restoring)
+export const canRestoreAccount = computed(() => canLogIn.value && account.value?.can_retry_restore === true)
 export const canQueryNodes = computed(() => installed.value && account.value?.authenticated === true && components.value?.acceleration_ready === true)
 export const canStartAcceleration = computed(() => canQueryNodes.value && !changingComponents.value &&
   servicePhase.value === 'online' && !stateErrors.value['加速'] && !stateErrors.value['组件'] &&
@@ -91,7 +91,8 @@ const refreshAccount = refreshState('账号', account, async () => {
   try { return await api<AccountState>('account/status') }
   catch (error) {
     if (error instanceof ApiError && error.status === 404) return null
-    if (error instanceof ApiError && error.status === 409) return account.value
+    // A busy account can reuse a known snapshot. On first load we need a retry.
+    if (error instanceof ApiError && error.status === 409 && account.value) return account.value
     throw error
   }
 })
